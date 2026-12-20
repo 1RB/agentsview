@@ -1140,7 +1140,7 @@ func (b *codexSessionBuilder) inheritedTokenCount(ctx context.Context, info stri
 	}
 	want := codexTokenCountDigest(info)
 	for rollout, ends := range candidates {
-		if codexRolloutHasTokenCount(ctx, b.usageHistory.paths[rollout], ends, want) {
+		if codexRolloutHasTokenCount(ctx, b.usageHistory.files[rollout], ends, want) {
 			return true
 		}
 	}
@@ -1158,11 +1158,15 @@ func (b *codexSessionBuilder) inheritedWithinBase(count codexParentTokenCount) b
 }
 
 // codexRolloutHasTokenCount re-reads one rollout and hashes only the lines
-// ending at a candidate offset. A file that changed since it was cached can
-// only miss a match, which leaves the count attached as usage.
-func codexRolloutHasTokenCount(ctx context.Context, path string, ends map[int64]struct{}, want [sha256.Size]byte) bool {
+// ending at a candidate offset. A file that changed since it was cached has
+// different content at those offsets, so it never matches and the count stays
+// attached as usage.
+func codexRolloutHasTokenCount(ctx context.Context, file codexParentTurnCacheKey, ends map[int64]struct{}, want [sha256.Size]byte) bool {
+	if info, err := os.Stat(file.path); err != nil || codexParentTurnCacheKeyFor(file.path, info) != file {
+		return false
+	}
 	found := false
-	_, _ = readCodexJSONLFromPositionContext(ctx, path, 0, func(line string, end int64) {
+	_, _ = readCodexJSONLFromPositionContext(ctx, file.path, 0, func(line string, end int64) {
 		if _, ok := ends[end]; ok && !found {
 			found = codexTokenCountDigest(gjson.Get(line, "payload.info").Raw) == want
 		}
@@ -2451,13 +2455,13 @@ func (p *codexProvider) parentTurnResolver(
 		if history, ok := p.parentTurnCache.Get(files); ok {
 			return history, true
 		}
-		history := codexParentHistory{turnIDs: make(map[string]struct{})}
+		history := codexParentHistory{turnIDs: make(map[string]struct{}), files: files}
 		for _, path := range paths {
 			record := 0
 			inherited := false
 			key := CodexSessionUUIDFromFilename(filepath.Base(path))
 			rollout := len(history.rollouts)
-			history.rollouts, history.paths = append(history.rollouts, key), append(history.paths, path)
+			history.rollouts = append(history.rollouts, key)
 			_, err := readCodexJSONLFromPositionContext(ctx, path, 0, func(line string, end int64) {
 				record++
 				if record == 1 {
