@@ -1301,7 +1301,7 @@ func TestRawSyncStatusDerivationConfiguration(t *testing.T) {
 	}{
 		{name: "enabled", options: []Option{WithRawSyncDerivation(true)}, want: `"derivation_enabled":true`},
 		{name: "disabled", options: []Option{WithRawSyncDerivation(false)}, want: `"derivation_enabled":false`},
-		{name: "unknown"},
+		{name: "default disabled", want: `"derivation_enabled":false`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			auth := &rawSyncAuthStub{authenticateToken: func(_ context.Context, _ string, scope rawsync.DeviceTokenScope) (rawsync.AuthIdentity, error) {
@@ -1313,11 +1313,7 @@ func TestRawSyncStatusDerivationConfiguration(t *testing.T) {
 			srv := newRawSyncHTTPTestServer(t, auth, new(rawSyncCustodyStub), opts...)
 			recorder := serveRawSyncStatusRequest(t, srv, "Bearer avdt_status")
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-			if tt.want == "" {
-				assert.NotContains(t, recorder.Body.String(), "derivation_enabled")
-			} else {
-				assert.Contains(t, recorder.Body.String(), tt.want)
-			}
+			assert.Contains(t, recorder.Body.String(), tt.want)
 		})
 	}
 }
