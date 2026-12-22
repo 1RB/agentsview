@@ -1149,7 +1149,6 @@ type DB struct {
 	toolSubstringRepairPending atomic.Bool
 	recallFTSRepairPending     atomic.Bool
 	deferredMaintenancePending atomic.Bool
-	claudeFastPending          atomic.Bool
 	deferredRepositoryProjects atomic.Bool
 	deferToolIndex             bool
 	searchRepairQueued         chan struct{}
@@ -4277,7 +4276,7 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 	if err := ensureConversationSchemaOptionsLocked(ctx, w, deferWork, db.usageOnlyStorage()); err != nil {
 		return err
 	}
-	if err := db.scheduleClaudeFastPricingLocked(ctx, w, deferWork); err != nil {
+	if err := scheduleClaudeFastPricingLocked(ctx, w); err != nil {
 		return err
 	}
 	if err := scopeLegacyPiSourceUUIDsLocked(ctx, w); err != nil {
@@ -4467,7 +4466,7 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 		if err != nil {
 			return err
 		}
-		db.deferredMaintenancePending.Store(needed || db.claudeFastPending.Load())
+		db.deferredMaintenancePending.Store(needed)
 		return nil
 	}
 	if err := requeueInvalidArtifactPublicationsLocked(ctx, w); err != nil {
