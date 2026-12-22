@@ -122,9 +122,7 @@ function envelopeRun(
 /** Parses the text between folded envelopes on its own, so no marker spans a fold. */
 function segmentsAroundFolds(text: string, folds: Match[], hasToolUse: boolean): ContentSegment[] {
   const between = (gap: string) =>
-    gap.trim()
-      ? parseContent(gap.replace(/^\s*\n/, ""), hasToolUse, undefined, undefined, true)
-      : [];
+    gap.trim() ? parseBody(gap.replace(/^\s*\n/, ""), hasToolUse, true) : [];
   const segments: ContentSegment[] = [];
   let pos = 0;
   for (const fold of folds) {
@@ -177,7 +175,7 @@ export function parseSkillInvocation(content: string): ContentSegment | null {
 const SKILL_RE = /\[Skill: (.+?)\]\n?([\s\S]*?)\n?\[\/Skill\]/g;
 
 const TOOL_NAMES =
-  "Tool|Read|Write|Edit|Patch|Bash|Glob|Find|Grep|Other|TaskCreate|TaskUpdate|TaskGet|TaskList|Task|Agent|Skill|" +
+  "Tool|Read|Write|Edit|Patch|Bash|Glob|Find|Grep|Other|TaskCreate|TaskUpdate|TaskGet|TaskList|TaskTracker|Task|Agent|Skill|" +
   "SendMessage|Question|Todo List|Entering Plan Mode|" +
   "Exiting Plan Mode|exec_command|shell_command|" +
   "write_stdin|apply_patch|ApplyPatch|shell|parallel|view_image|" +
@@ -208,7 +206,7 @@ const TOOL_ALIASES: Record<string, string> = {
 };
 
 const TOOL_RE = new RegExp(
-  `\\[(${TOOL_NAMES})([^\\]]*)\\](?!\\()([\\s\\S]*?)(?=\\n\\[|\\n\\n|$)`,
+  String.raw`\[(${TOOL_NAMES})\b([^\]]*)\](?!(?:[^\[\]\n]*\])?[(\[])([\s\S]*?)(?=\n\[|\n\n|$)`,
   "g",
 );
 
@@ -331,11 +329,12 @@ function closingFence(
   contentStart: number,
   fenceLen: number,
   marker: string,
+  limit: number,
 ): { contentEnd: number; end: number } | undefined {
   let pos = contentStart;
-  while (pos < text.length) {
+  while (pos < limit) {
     const runStart = text.indexOf(marker, pos);
-    if (runStart < 0) return undefined;
+    if (runStart < 0 || runStart >= limit) return undefined;
     const lineStart = text.lastIndexOf("\n", runStart - 1) + 1;
     const nextLineStart = text.indexOf("\n", runStart);
     const lineEnd = nextLineStart >= 0 ? nextLineStart : text.length;
@@ -351,7 +350,7 @@ function closingFence(
   return undefined;
 }
 
-function codeBlockMatches(text: string): Match[] {
+function codeBlockMatches(text: string, blocks: RegExpExecArray[]): Match[] {
   const matches: Match[] = [];
   const opener = /```|~~~/g;
   let pos = 0;
@@ -380,7 +379,10 @@ function codeBlockMatches(text: string): Match[] {
     }
 
     const contentStart = lineEnd + 1;
-    const close = closingFence(text, contentStart, fenceLen, marker);
+    // A stray fence in reasoning or a skill cannot close in the reply.
+    const block = blocks.find((m) => m.index < start && start < m.index + m[0].length);
+    const limit = block ? block.index + block[0].length : text.length;
+    const close = closingFence(text, contentStart, fenceLen, marker, limit);
     if (close === undefined) {
       pos = infoStart;
       continue;
@@ -414,7 +416,9 @@ function codeBlockMatches(text: string): Match[] {
 function extractMatches(text: string, parseTools: boolean, isUser: boolean): Match[] {
   const matches: Match[] = [];
 
-  const fences = codeBlockMatches(text);
+  const thinking = isUser ? [] : [...text.matchAll(THINKING_MARKED_RE)];
+  const skills = [...text.matchAll(SKILL_RE)];
+  const fences = codeBlockMatches(text, [...thinking, ...skills]);
   const codeSpans: Array<[number, number]> = [];
   let offset = 0;
   function scanGap(end: number) {
@@ -431,7 +435,7 @@ function extractMatches(text: string, parseTools: boolean, isUser: boolean): Mat
 
   if (!isUser) {
     // Marked blocks (explicit [/Thinking] delimiters)
-    for (const m of text.matchAll(THINKING_MARKED_RE)) {
+    for (const m of thinking) {
       if (insideInlineCode(m.index!, codeSpans)) continue;
       matches.push({
         start: m.index!,
@@ -462,7 +466,7 @@ function extractMatches(text: string, parseTools: boolean, isUser: boolean): Mat
   }
 
   // Skill blocks
-  for (const m of text.matchAll(SKILL_RE)) {
+  for (const m of skills) {
     const start = m.index!;
     const end = start + m[0].length;
     if (insideInlineCode(start, codeSpans)) continue;
@@ -590,25 +594,17 @@ export function parseContent(
   }
 
   const folds = isUser ? foldedXmlMatches(text) : [];
-  if (folds.length > 0) {
-    const segments = segmentsAroundFolds(text, folds, hasToolUse);
-    if (cacheKey) segmentCache.set(cacheKey, segments);
-    return segments;
-  }
-
-  const matches = extractMatches(text, hasToolUse, isUser);
-
-  if (matches.length === 0) {
-    const onlyText: ContentSegment[] = [{ type: "text", content: text.trimEnd() }];
-    if (cacheKey) segmentCache.set(cacheKey, onlyText);
-    return onlyText;
-  }
-
-  const deduped = resolveOverlaps(matches);
-  const segments = mergeThinking(buildSegments(text, deduped));
-
+  const segments = folds.length
+    ? segmentsAroundFolds(text, folds, hasToolUse)
+    : parseBody(text, hasToolUse, isUser);
   if (cacheKey) segmentCache.set(cacheKey, segments);
   return segments;
+}
+
+function parseBody(text: string, hasToolUse: boolean, isUser: boolean): ContentSegment[] {
+  const matches = extractMatches(text, hasToolUse, isUser);
+  if (!matches.length) return [{ type: "text", content: text.trimEnd() }];
+  return mergeThinking(buildSegments(text, resolveOverlaps(matches)));
 }
 
 /** Parses a stored message, separating attachments and folding harness envelopes in user turns. */
