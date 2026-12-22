@@ -3257,3 +3257,8 @@ func TestOnDemandSyncDoneAfterIncompleteRebuild(t *testing.T) {
 	require.Contains(t, w.Body.String(), "error")
 	assert.Positive(t, calls.Load())
 }
+
+func TestIncompleteLocalSyncReportsCause(t *testing.T) {
+	err := requireProcessingComplete(syncpkg.SyncStats{Failed: 1})
+	require.ErrorContains(t, err, "1 session file could not be read")
+}
