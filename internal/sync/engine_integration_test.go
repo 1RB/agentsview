@@ -19124,6 +19124,8 @@ func TestIncrementalSync_CodexImportedTurnSurvivesRestart(t *testing.T) {
 }
 
 func TestClaudeRewindPins(t *testing.T) {
+	t.Parallel()
+
 	for _, mode := range []string{"all", "single", "rebuild", "retained only"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
