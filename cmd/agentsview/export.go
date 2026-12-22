@@ -1102,9 +1102,10 @@ func cloneExportSessionsModelRate(
 }
 
 type exportSessionsModelResolutionKey struct {
-	pricedModel       string
-	matchedPattern    string
-	hasMatchedPattern bool
+	pricedModel          string
+	matchedPattern       string
+	hasMatchedPattern    bool
+	standardRateEstimate bool
 }
 
 func mergeExportSessionsModelProvenanceInPlace(
@@ -1140,7 +1141,10 @@ func mergeExportSessionsModelProvenanceInPlace(
 			if left.hasMatchedPattern != right.hasMatchedPattern {
 				return !left.hasMatchedPattern
 			}
-			return left.matchedPattern < right.matchedPattern
+			if left.matchedPattern != right.matchedPattern {
+				return left.matchedPattern < right.matchedPattern
+			}
+			return !left.standardRateEstimate && right.standardRateEstimate
 		})
 	}
 	return merged
@@ -1169,7 +1173,8 @@ func exportSessionsModelRateKey(
 	rate export.EffectiveModelRate,
 ) exportSessionsModelResolutionKey {
 	key := exportSessionsModelResolutionKey{
-		pricedModel: rate.PricedModel,
+		pricedModel:          rate.PricedModel,
+		standardRateEstimate: rate.StandardRateEstimate,
 	}
 	if rate.MatchedPattern != nil {
 		key.matchedPattern = *rate.MatchedPattern
