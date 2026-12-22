@@ -8,7 +8,7 @@ import (
 )
 
 func TestReasoningEffortUploadConversion(t *testing.T) {
-	result := sessionBatchWriteFromParsed(
+	result := mustUploadWrite(t,
 		parser.ParsedSession{ID: "upload-session"},
 		[]parser.ParsedMessage{{
 			Ordinal:         0,
