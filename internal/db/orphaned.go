@@ -1902,6 +1902,9 @@ func (d *DB) CopySessionMetadataFrom(
 			)`); err != nil {
 			return fmt.Errorf("copying pinned messages: %w", err)
 		}
+		if err := d.preserveRebuiltPinsTx(ctx, tx, sourcePath); err != nil {
+			return err
+		}
 	}
 
 	if oldDBHasTable(ctx, tx, "cursor_usage_events") {
@@ -3918,3 +3921,43 @@ const sourceRootKeepsArchivedCwdSQL = `
 	AND NOT excluded.path_exact
 	AND trim(session_project_identity_snapshots.root_path) != ''
 	AND agentsview_stored_root_within(excluded.root_path, session_project_identity_snapshots.root_path)`
+
+// Preserve only sessions present on both sides. Existing Trash copies are
+// carried over separately and must not spawn another copy on each rebuild.
+func (d *DB) preserveRebuiltPinsTx(ctx context.Context, tx *sql.Tx, path string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT p.session_id FROM old_db.pinned_messages p
+		JOIN old_db.messages m ON m.id = p.message_id AND m.session_id = p.session_id
+		LEFT JOIN _codex_page_metadata mapped ON mapped.source_id = p.session_id
+		JOIN main.sessions s ON s.id = COALESCE(mapped.target_id, p.session_id)
+		WHERE s.deleted_at IS NULL
+		GROUP BY p.session_id, s.id
+		HAVING COUNT(*) > (SELECT COUNT(*) FROM main.pinned_messages n WHERE n.session_id = s.id)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil || len(ids) == 0 {
+		return err
+	}
+	source, err := OpenReadOnly(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	var pending recallEvidenceRevocationEvents
+	for _, id := range ids {
+		if _, err := d.copyPriorSessionTx(ctx, tx, contextTransaction{ctx: ctx, tx: tx}, source, id, nil, nil, &pending); err != nil {
+			return fmt.Errorf("preserving pins for %s: %w", id, err)
+		}
+	}
+	return nil
+}
