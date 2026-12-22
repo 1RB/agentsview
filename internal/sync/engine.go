@@ -12627,6 +12627,21 @@ func (e *Engine) writeBatchWithOutcome(
 	)
 }
 
+func (e *Engine) needsBatchWriter(ctx context.Context, pw pendingWrite) (bool, error) {
+	claudeSources, err := e.claudeSubagentWriteSources(ctx, pw)
+	if err != nil {
+		return false, err
+	}
+	if claudeSources != nil || pw.sess.CodexFork != nil || pw.ordinalDrift {
+		return true, nil
+	}
+	if pw.staged != nil {
+		return false, nil
+	}
+	pins, err := e.db.GetPinnedMessageIDs(ctx, applyIDPrefixToID(e.idPrefix, pw.sess.ID))
+	return len(pins) > 0, err
+}
+
 func (e *Engine) writeBatchWithOutcomeContext(
 	ctx context.Context,
 	batch []pendingWrite,
@@ -12693,13 +12708,13 @@ func (e *Engine) writeBatchWithOutcomeContext(
 		if ctx.Err() != nil {
 			return outcome
 		}
-		claudeSources, err := e.claudeSubagentWriteSources(ctx, pw)
+		useBatch, err := e.needsBatchWriter(ctx, pw)
 		if err != nil {
 			outcome.err = err
 			outcome.failedSessions++
 			return outcome
 		}
-		if claudeSources != nil || pw.sess.CodexFork != nil || pw.ordinalDrift {
+		if useBatch {
 			// Keep contributing paths and content in the same transaction.
 			version := e.db.GetSessionDataVersion(ctx, applyIDPrefixToID(e.idPrefix, pw.sess.ID))
 			stale := version > 0 && version < db.CurrentDataVersion()
@@ -13882,7 +13897,7 @@ func (e *Engine) writeBatchBulkWithOutcomeContext(
 				DataVersion:                  dataVersionForWrite(pw),
 				ReplaceMessages:              replaceMessages,
 				ReplaceIfStale:               true,
-				KeepTrashedCopyOnlyOnPinLoss: pw.ordinalDrift,
+				KeepTrashedCopyOnlyOnPinLoss: true,
 				Checkpoint:                   checkpoint,
 				CheckpointBlobs:              checkpointBlobs,
 				ClaudeSubagentSources:        claudeSources,
@@ -14205,11 +14220,11 @@ func (e *Engine) writeSessionFullWithResolver(
 		return err
 	}
 	pw = preserved[0]
-	claudeSources, err := e.claudeSubagentWriteSources(ctx, pw)
+	useBatch, err := e.needsBatchWriter(ctx, pw)
 	if err != nil {
 		return err
 	}
-	if claudeSources != nil || pw.sess.CodexFork != nil || pw.ordinalDrift {
+	if useBatch {
 		outcome := e.writeBatchBulkWithOutcomeContext(ctx, []pendingWrite{pw}, true)
 		if outcome.err != nil {
 			return outcome.err
