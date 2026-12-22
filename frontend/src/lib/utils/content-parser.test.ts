@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vite-plus/test";
 import {
   parseContent,
+  parseMessageContent,
   parseSkillInvocation,
   isToolOnly,
   enrichSegments,
@@ -1525,5 +1526,52 @@ describe("parseSkillInvocation", () => {
   it("returns null for content outside the envelope", () => {
     expect(parseSkillInvocation("plain text")).toBeNull();
     expect(parseSkillInvocation("[Skill: x]\nbody")).toBeNull();
+  });
+});
+
+describe("transcript markers", () => {
+  it.each(["Read more", "Edit on GitHub", "Task force"])(
+    "keeps the %s link before Bash",
+    (caption) => {
+      const prose = `[${caption}](https://example.org/guide) explains this.`;
+      const msg = makeMsg({
+        content: prose + "\n\n[Bash]\n$ pwd",
+        has_tool_use: true,
+        tool_calls: [
+          { call_index: 0, tool_name: "Bash", category: "Bash", input_json: '{"command":"pwd"}' },
+        ],
+      });
+      expect(enrichSegments(parseMessageContent(msg), msg.tool_calls)).toMatchObject([
+        { type: "text", content: prose },
+        { type: "tool", label: "Bash", toolCall: msg.tool_calls![0] },
+      ]);
+      expect(hasVisibleSegments(msg, (type) => type === "assistant")).toBe(true);
+    },
+  );
+
+  it("keeps user thinking markers literal", () => {
+    const content = "Note\n[Thinking]\nexample";
+    expect(parseMessageContent(makeMsg({ role: "user", content }))).toEqual([
+      { type: "text", content },
+    ]);
+  });
+
+  it.each([
+    "```js\r\nconst answer = 42;\r\n```",
+    "~~~txt\n[Thinking]\nexample\n[/Thinking]\n~~~",
+    "~~~txt\r\n[Bash]\r\n~~~",
+  ])("keeps markers in code: %s", (fence) => {
+    expect(parseContent(fence + "\r\nNext.")).toMatchObject([
+      { type: "code" },
+      { type: "text", content: "\nNext." },
+    ]);
+  });
+
+  it("does not pair inline ticks across fences", () => {
+    const content = '```python\nquote = "`"\n```\n\n[Bash]\n$ echo `pwd`';
+    expect(parseContent(content)).toMatchObject([
+      { type: "code" },
+      { type: "tool", label: "Bash" },
+    ]);
   });
 });

@@ -122,7 +122,9 @@ function envelopeRun(
 /** Parses the text between folded envelopes on its own, so no marker spans a fold. */
 function segmentsAroundFolds(text: string, folds: Match[], hasToolUse: boolean): ContentSegment[] {
   const between = (gap: string) =>
-    gap.trim() ? parseContent(gap.replace(/^\s*\n/, ""), hasToolUse) : [];
+    gap.trim()
+      ? parseContent(gap.replace(/^\s*\n/, ""), hasToolUse, undefined, undefined, true)
+      : [];
   const segments: ContentSegment[] = [];
   let pos = 0;
   for (const fold of folds) {
@@ -175,7 +177,7 @@ export function parseSkillInvocation(content: string): ContentSegment | null {
 const SKILL_RE = /\[Skill: (.+?)\]\n?([\s\S]*?)\n?\[\/Skill\]/g;
 
 const TOOL_NAMES =
-  "Tool|Read|Write|Edit|Patch|Bash|Glob|Grep|Other|TaskCreate|TaskUpdate|TaskGet|TaskList|Task|Agent|Skill|" +
+  "Tool|Read|Write|Edit|Patch|Bash|Glob|Find|Grep|Other|TaskCreate|TaskUpdate|TaskGet|TaskList|Task|Agent|Skill|" +
   "SendMessage|Question|Todo List|Entering Plan Mode|" +
   "Exiting Plan Mode|exec_command|shell_command|" +
   "write_stdin|apply_patch|ApplyPatch|shell|parallel|view_image|" +
@@ -205,7 +207,10 @@ const TOOL_ALIASES: Record<string, string> = {
   find: "Read",
 };
 
-const TOOL_RE = new RegExp(`\\[(${TOOL_NAMES})([^\\]]*)\\]([\\s\\S]*?)(?=\\n\\[|\\n\\n|$)`, "g");
+const TOOL_RE = new RegExp(
+  `\\[(${TOOL_NAMES})([^\\]]*)\\](?!\\()([\\s\\S]*?)(?=\\n\\[|\\n\\n|$)`,
+  "g",
+);
 
 /** Returns true if text[from..to) contains a backtick run of
  *  exactly `len` characters. Used to detect a closing inline
@@ -315,9 +320,9 @@ function atFenceLineStart(text: string, pos: number): boolean {
   return /^[ \t]{0,3}$/.test(text.slice(lineStart, pos));
 }
 
-function countBackticks(text: string, pos: number): number {
+function countFenceChars(text: string, pos: number): number {
   let end = pos;
-  while (end < text.length && text[end] === "`") end++;
+  while (end < text.length && text[end] === text[pos]) end++;
   return end - pos;
 }
 
@@ -325,52 +330,57 @@ function closingFence(
   text: string,
   contentStart: number,
   fenceLen: number,
+  marker: string,
 ): { contentEnd: number; end: number } | undefined {
   let pos = contentStart;
   while (pos < text.length) {
-    const tickStart = text.indexOf("`", pos);
-    if (tickStart < 0) return undefined;
-    const lineStart = text.lastIndexOf("\n", tickStart - 1) + 1;
-    const nextLineStart = text.indexOf("\n", tickStart);
+    const runStart = text.indexOf(marker, pos);
+    if (runStart < 0) return undefined;
+    const lineStart = text.lastIndexOf("\n", runStart - 1) + 1;
+    const nextLineStart = text.indexOf("\n", runStart);
     const lineEnd = nextLineStart >= 0 ? nextLineStart : text.length;
 
-    const tickCount = countBackticks(text, tickStart);
-    const rest = text.slice(tickStart + tickCount, lineEnd);
-    if (tickCount >= fenceLen && atFenceLineStart(text, tickStart) && /^[ \t]*$/.test(rest)) {
+    const runLength = countFenceChars(text, runStart);
+    const rest = text.slice(runStart + runLength, lineEnd);
+    if (runLength >= fenceLen && atFenceLineStart(text, runStart) && /^[ \t]*\r?$/.test(rest)) {
       return { contentEnd: lineStart, end: lineEnd };
     }
 
-    pos = tickStart + tickCount;
+    pos = runStart + runLength;
   }
   return undefined;
 }
 
 function codeBlockMatches(text: string): Match[] {
   const matches: Match[] = [];
+  const opener = /```|~~~/g;
   let pos = 0;
 
   while (pos < text.length) {
-    const start = text.indexOf("```", pos);
-    if (start < 0) break;
+    opener.lastIndex = pos;
+    const opening = opener.exec(text);
+    if (!opening) break;
+    const start = opening.index;
+    const marker = opening[0][0]!;
 
     if (!atFenceLineStart(text, start)) {
       pos = start + 1;
       continue;
     }
 
-    const fenceLen = countBackticks(text, start);
+    const fenceLen = countFenceChars(text, start);
     const infoStart = start + fenceLen;
     const lineEnd = text.indexOf("\n", infoStart);
     if (lineEnd < 0) break;
 
     const info = text.slice(infoStart, lineEnd);
-    if (info.includes("`")) {
+    if (marker === "`" && info.includes("`")) {
       pos = infoStart;
       continue;
     }
 
     const contentStart = lineEnd + 1;
-    const close = closingFence(text, contentStart, fenceLen);
+    const close = closingFence(text, contentStart, fenceLen, marker);
     if (close === undefined) {
       pos = infoStart;
       continue;
@@ -401,42 +411,54 @@ function codeBlockMatches(text: string): Match[] {
   return matches;
 }
 
-function extractMatches(text: string, parseTools = true): Match[] {
+function extractMatches(text: string, parseTools: boolean, isUser: boolean): Match[] {
   const matches: Match[] = [];
 
-  // Pre-compute inline code spans so we can skip
-  // false-positive marker matches inside backtick-quoted
-  // text (e.g. `` `[Thinking]` `` in prose).
-  const codeSpans = scanInlineCodeSpans(text);
-
-  // Marked blocks (explicit [/Thinking] delimiters)
-  for (const m of text.matchAll(THINKING_MARKED_RE)) {
-    if (insideInlineCode(m.index!, codeSpans)) continue;
-    matches.push({
-      start: m.index!,
-      end: m.index! + m[0].length,
-      segment: {
-        type: "thinking",
-        content: (m[1] ?? "").trim(),
-      },
-    });
+  const fences = codeBlockMatches(text);
+  const codeSpans: Array<[number, number]> = [];
+  let offset = 0;
+  function scanGap(end: number) {
+    for (const [start, stop] of scanInlineCodeSpans(text.slice(offset, end))) {
+      codeSpans.push([offset + start, offset + stop]);
+    }
   }
+  for (const fence of fences) {
+    scanGap(fence.start);
+    codeSpans.push([fence.start, fence.end]);
+    offset = fence.end;
+  }
+  scanGap(text.length);
 
-  // Legacy blocks (no end marker) — skip ranges already matched
-  for (const m of text.matchAll(THINKING_LEGACY_RE)) {
-    const start = m.index!;
-    const end = start + m[0].length;
-    if (insideInlineCode(start, codeSpans)) continue;
-    const overlaps = matches.some((o) => start >= o.start && start < o.end);
-    if (overlaps) continue;
-    matches.push({
-      start,
-      end,
-      segment: {
-        type: "thinking",
-        content: (m[1] ?? "").trim(),
-      },
-    });
+  if (!isUser) {
+    // Marked blocks (explicit [/Thinking] delimiters)
+    for (const m of text.matchAll(THINKING_MARKED_RE)) {
+      if (insideInlineCode(m.index!, codeSpans)) continue;
+      matches.push({
+        start: m.index!,
+        end: m.index! + m[0].length,
+        segment: {
+          type: "thinking",
+          content: (m[1] ?? "").trim(),
+        },
+      });
+    }
+
+    // Legacy blocks (no end marker) — skip ranges already matched
+    for (const m of text.matchAll(THINKING_LEGACY_RE)) {
+      const start = m.index!;
+      const end = start + m[0].length;
+      if (insideInlineCode(start, codeSpans)) continue;
+      const overlaps = matches.some((o) => start >= o.start && start < o.end);
+      if (overlaps) continue;
+      matches.push({
+        start,
+        end,
+        segment: {
+          type: "thinking",
+          content: (m[1] ?? "").trim(),
+        },
+      });
+    }
   }
 
   // Skill blocks
@@ -476,7 +498,7 @@ function extractMatches(text: string, parseTools = true): Match[] {
     }
   }
 
-  for (const m of codeBlockMatches(text)) {
+  for (const m of fences) {
     const idx = m.start;
     const insideOther = matches.some((o) => idx >= o.start && idx < o.end);
     if (insideOther) continue;
@@ -553,13 +575,13 @@ export function parseContent(
   hasToolUse = true,
   messageId?: number,
   contentLength?: number,
-  foldHarness = false,
+  isUser = false,
 ): ContentSegment[] {
   if (!text) return [];
 
   const cacheKey =
     messageId !== undefined
-      ? `${hasToolUse ? "t" : "n"}${foldHarness ? "f" : ""}:${messageId}:${contentLength ?? text.length}`
+      ? `${hasToolUse ? "t" : "n"}${isUser ? "f" : ""}:${messageId}:${contentLength ?? text.length}`
       : undefined;
 
   if (cacheKey) {
@@ -567,14 +589,14 @@ export function parseContent(
     if (cached) return cached;
   }
 
-  const folds = foldHarness ? foldedXmlMatches(text) : [];
+  const folds = isUser ? foldedXmlMatches(text) : [];
   if (folds.length > 0) {
     const segments = segmentsAroundFolds(text, folds, hasToolUse);
     if (cacheKey) segmentCache.set(cacheKey, segments);
     return segments;
   }
 
-  const matches = extractMatches(text, hasToolUse);
+  const matches = extractMatches(text, hasToolUse, isUser);
 
   if (matches.length === 0) {
     const onlyText: ContentSegment[] = [{ type: "text", content: text.trimEnd() }];
