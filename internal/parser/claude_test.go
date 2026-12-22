@@ -870,3 +870,11 @@ func TestClaudeRenameSetsDisplayName(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeFastProvider(t *testing.T) {
+	for usage, want := range map[string]string{`{"speed":"fast"}`: "anthropic-fast", `{"speed":"standard"}`: "", `{}`: ""} {
+		var msg ParsedMessage
+		extractClaudeTokenFields(&msg, `{"message":{"usage":`+usage+`}}`)
+		assert.Equal(t, want, msg.ProviderID, usage)
+	}
+}

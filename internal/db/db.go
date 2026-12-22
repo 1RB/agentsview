@@ -824,9 +824,10 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // V1 and pre-52 rows without stored IDs cannot be scoped from the archive.)
 // (239: recover late WorkBuddy tool results.)
 // (240: recover plain-text Codex agent launch and wait results.)
+// (241: recover Claude fast billing from archived usage.)
 const (
 	codexUsageClassificationDataVersion = 204
-	dataVersion                         = 240
+	dataVersion                         = 241
 )
 
 const archiveOnlyVersionBase = 1 << 20
@@ -4273,6 +4274,9 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 		return err
 	}
 	if err := ensureConversationSchemaOptionsLocked(ctx, w, deferWork, db.usageOnlyStorage()); err != nil {
+		return err
+	}
+	if err := restoreClaudeFastPricingLocked(ctx, w); err != nil {
 		return err
 	}
 	if err := scopeLegacyPiSourceUUIDsLocked(ctx, w); err != nil {
