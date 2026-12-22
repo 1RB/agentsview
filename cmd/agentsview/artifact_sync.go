@@ -224,15 +224,17 @@ func runLocalAndArtifactFolderSync(
 	database *db.DB,
 	cfg SyncConfig,
 ) (artifact.SyncResult, error) {
-	if _, _, err := runLocalSyncResult(
+	_, stats, err := runLocalSyncResult(
 		ctx,
 		appCfg,
 		database,
 		cfg.Full,
-	); err != nil {
+	)
+	if err != nil {
 		return artifact.SyncResult{}, err
 	}
-	return runArtifactFolderSync(ctx, appCfg, database, cfg)
+	result, err := runArtifactFolderSync(ctx, appCfg, database, cfg)
+	return result, errors.Join(err, stats.S3ListingError())
 }
 
 func artifactSyncForbiddenRoots(appCfg config.Config) []string {

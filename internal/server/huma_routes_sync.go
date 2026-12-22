@@ -102,7 +102,7 @@ func requireProcessingComplete(stats syncpkg.SyncStats) error {
 	if stats.ProcessingComplete() {
 		return nil
 	}
-	return fmt.Errorf("local sync processing incomplete: %s", stats.IncompleteCause())
+	return errors.New("local sync processing incomplete")
 }
 
 // requireArchiveRebuilt fails a sync that left the archive stale. When a
@@ -477,6 +477,9 @@ func (s *Server) runSyncWhenReady(
 		}
 		stats, err := s.runSyncWithResyncFallback(ctx, engine, progress)
 		if !in.Wait || !errors.Is(err, syncpkg.ErrSyncInProgress) {
+			if !in.StartupOnly && err == nil {
+				err = stats.S3ListingError()
+			}
 			return stats, err
 		}
 		if progress != nil {
@@ -720,6 +723,9 @@ func (s *Server) runResyncRoute(
 		err = s.requireArchiveRebuilt()
 	}
 	s.notifyAfterSync(stats, err)
+	if err == nil {
+		err = stats.S3ListingError()
+	}
 	return stats, err
 }
 
@@ -991,6 +997,11 @@ func (s *Server) runRemoteSyncRequest(
 	}
 	if (blocked == nil && ctx.Err() == nil) || remoteStats.SessionsSynced > 0 || (localStats != nil && localStats.ChangedArchive()) {
 		s.notifyOnDemandSyncDone()
+	}
+	if blocked == nil && localStats != nil {
+		if err := localStats.S3ListingError(); err != nil {
+			response.cause, response.Error = err, err.Error()
+		}
 	}
 	if errors.Is(blocked, syncpkg.ErrUnifiedRebuildAborted) {
 		response.ErrorCode = "unified_rebuild_aborted"
