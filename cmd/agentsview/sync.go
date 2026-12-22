@@ -263,7 +263,7 @@ func doSync(ctx context.Context, cfg SyncConfig) (hadRemoteFailures bool) {
 	)
 	progress.Finish()
 	reportRemoteFailures(failures)
-	listing, skipped := errors.AsType[listingFailure](blocked)
+	listing, skipped := errors.AsType[listingError](blocked)
 	if blocked != nil && !skipped {
 		if _, ok := errors.AsType[*remotesync.PendingCleanupError](blocked); ok {
 			log.Printf("remote HTTP sync blocked by pending cleanup: %v", blocked)
@@ -947,7 +947,7 @@ func runLocalSyncResult(
 	return didResync, stats, err
 }
 
-type listingFailure struct{ error }
+type listingError struct{ error }
 
 func runLocalSyncWithRebuild(
 	ctx context.Context,
@@ -971,7 +971,7 @@ func runLocalSyncWithRebuild(
 		}
 	}
 	if err := stats.S3ListingError(); err != nil {
-		return didResync, listingFailure{err}
+		return didResync, listingError{err}
 	}
 	printDirectSyncResult(ctx, database, stats, started)
 	return didResync, nil
