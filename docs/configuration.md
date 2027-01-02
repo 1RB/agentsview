@@ -3306,14 +3306,21 @@ sudo sysctl fs.inotify.max_user_watches=524288
 ## Memory Behavior
 
 The serve daemon sets a 4 GiB Go soft memory limit as a backstop so large
-requests run with normal GC pacing; setting `GOMEMLIMIT` lower trades GC time
-for a smaller heap. On Linux, every agentsview process limits glibc to two
-malloc arenas and pins the heap trim threshold at 1 MiB. Pinning that threshold
-disables glibc's dynamic adjustment, which otherwise lets a long-running process
-stop trimming until up to 64 MiB is free, so memory freed by the SQLite driver
-returns to the operating system instead of accumulating as fragmentation. You
-can override any of these defaults by setting `GOMEMLIMIT`, `MALLOC_ARENA_MAX`,
-or `MALLOC_TRIM_THRESHOLD_` in the process's environment.
+requests run with normal GC pacing. Setting `GOMEMLIMIT` lower trades GC time for
+a smaller heap. SQLite memory is outside the limit.
+
+On a computer with 32 GiB of memory or less, the daemon also collects garbage
+twice as often. That takes more CPU time and leaves more memory for other apps.
+Set `GOGC=100` for the usual pace. AgentsView reads the host's memory, so in a
+container with less memory than its host, set `GOGC=50` yourself.
+
+On Linux, every agentsview process limits glibc to two malloc arenas and pins
+the heap trim threshold at 1 MiB. Pinning that threshold disables glibc's
+dynamic adjustment, which otherwise lets a long-running process stop trimming
+until up to 64 MiB is free, so memory freed by the SQLite driver returns to the
+operating system instead of accumulating as fragmentation. You can override
+these two defaults by setting `MALLOC_ARENA_MAX` or `MALLOC_TRIM_THRESHOLD_` in
+the process's environment.
 
 ## Manual Sync
 

@@ -1,10 +1,12 @@
 package filing
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -118,11 +120,11 @@ func (f *Filer) Preview(ctx context.Context, fingerprint string) (kata.CreateIss
 	if err != nil {
 		return kata.CreateIssue{}, err
 	}
-	sig, date, err := f.lastSignal(ctx, p, nil)
+	sig, date, displayPattern, err := f.resolveSignal(ctx, p, false, 0, "", nil)
 	if err != nil {
 		return kata.CreateIssue{}, err
 	}
-	return buildIssue(sig, issueContext{Date: date, PublicURL: f.PublicURL, Pattern: p}), nil
+	return buildIssue(sig, issueContext{Date: date, PublicURL: f.PublicURL, Pattern: displayPattern}), nil
 }
 
 // File links the pattern to its Kata issue, creating the issue only when
@@ -130,16 +132,35 @@ func (f *Filer) Preview(ctx context.Context, fingerprint string) (kata.CreateIss
 // link, and so does one a person links while File waits on Kata: File only
 // adds a link, never replaces one.
 func (f *Filer) File(ctx context.Context, fingerprint string) (Result, error) {
-	return f.file(ctx, fingerprint, false, nil)
+	return f.file(ctx, fingerprint, false, 0, "", nil)
 }
 
 // errPaused reports that a person paused the pattern while automatic filing
 // worked on it, so the automatic link was not saved.
 var errPaused = errors.New("a person paused automatic filing for this pattern")
 
+// errStaleRefusalRules reports that a signal came from rules older than
+// friction-v13 (before user tool refusals were reclassified as interruptions
+// and omitted from tool-derived patterns).
+var errStaleRefusalRules = fmt.Errorf(
+	"%w: signal predates tool-refusal exclusion; rebuild the digest locally (or recompute and push findings from the source machine before rebuilding a hub digest)",
+	ErrNotFileable,
+)
+
+// signalNeedsRefusalReclassification reports whether a signal kind or pattern
+// can change under friction-v13's tool-refusal exclusion. Error findings and
+// every tool-derived pattern detector consume tool calls; only
+// context_pressure reads context usage alone.
+func signalNeedsRefusalReclassification(sig friction.Signal) bool {
+	if sig.Kind == friction.KindError {
+		return true
+	}
+	return sig.Kind == friction.KindPattern && sig.Label != friction.PatternContextPressure
+}
+
 // file is File; automatic filing sets auto, so its link never undoes a
 // pause a person set meanwhile.
-func (f *Filer) file(ctx context.Context, fingerprint string, auto bool, days dailySignals) (Result, error) {
+func (f *Filer) file(ctx context.Context, fingerprint string, auto bool, minSessions int, since string, days dailySignals) (Result, error) {
 	p, err := f.pattern(ctx, fingerprint)
 	if err != nil {
 		return Result{}, err
@@ -151,7 +172,7 @@ func (f *Filer) file(ctx context.Context, fingerprint string, auto bool, days da
 		// A person paused it after the pass chose it; Kata is not contacted.
 		return Result{}, errPaused
 	}
-	sig, date, err := f.lastSignal(ctx, p, days)
+	sig, date, displayPattern, err := f.resolveSignal(ctx, p, auto, minSessions, since, days)
 	if err != nil {
 		return Result{}, err
 	}
@@ -170,7 +191,7 @@ func (f *Filer) file(ctx context.Context, fingerprint string, auto bool, days da
 	default:
 		return Result{}, &AmbiguousError{Candidates: matches}
 	}
-	req := buildIssue(sig, issueContext{Date: date, PublicURL: f.PublicURL, Pattern: p})
+	req := buildIssue(sig, issueContext{Date: date, PublicURL: f.PublicURL, Pattern: displayPattern})
 	// The fingerprint names the pattern, so a retried create reuses the
 	// issue the first attempt made.
 	created, err := f.Kata.CreateIssue(ctx, "friction-"+fingerprint, req)
@@ -325,50 +346,183 @@ func (f *Filer) pattern(ctx context.Context, fingerprint string) (frictiondb.Fri
 	return rows[0], nil
 }
 
-// lastSignal loads the signal a fileable pattern was last seen as, from the
-// digest of its last-seen date, and that date.
-func (f *Filer) lastSignal(ctx context.Context, p frictiondb.FrictionPattern, days dailySignals) (friction.Signal, string, error) {
-	if !friction.Fileable(friction.Kind(p.Kind)) {
-		return friction.Signal{}, "", fmt.Errorf("%w: %s", ErrNotFileable, p.Kind)
+// resolveSignal loads the latest verified, non-refusal signal for a fileable
+// pattern, verifies that automatic filing's since window and minSessions
+// threshold are satisfied by verified v13 occurrences, and returns a pattern
+// summary whose counts exclude reclassified or stale denials.
+func (f *Filer) resolveSignal(
+	ctx context.Context, p frictiondb.FrictionPattern, auto bool, minSessions int, since string, days dailySignals,
+) (friction.Signal, string, frictiondb.FrictionPattern, error) {
+	kind := friction.Kind(p.Kind)
+	if !friction.Fileable(kind) {
+		return friction.Signal{}, "", frictiondb.FrictionPattern{}, fmt.Errorf("%w: %s", ErrNotFileable, p.Kind)
 	}
-	signals, err := days.load(ctx, f.Store, p.LastSeenDate)
+	lastSigs, _, err := days.load(ctx, f.Store, p.LastSeenDate)
 	if err != nil {
-		return friction.Signal{}, "", err
+		return friction.Signal{}, "", frictiondb.FrictionPattern{}, err
 	}
-	sig, ok := lastOccurrence(signals, p)
-	if !ok {
-		return friction.Signal{}, "", fmt.Errorf("%w: not in the %s digest", ErrPatternNotFound, p.LastSeenDate)
+	if sig, ok := lastOccurrence(lastSigs, p); ok && !signalNeedsRefusalReclassification(sig) {
+		return sig, p.LastSeenDate, p, nil
 	}
-	return sig, p.LastSeenDate, nil
+	if kind != friction.KindError && kind != friction.KindPattern {
+		return friction.Signal{}, "", frictiondb.FrictionPattern{}, fmt.Errorf("%w: not in the %s digest", ErrPatternNotFound, p.LastSeenDate)
+	}
+
+	from := p.FirstSeenDate
+	if from == "" || from > p.LastSeenDate {
+		from = p.LastSeenDate
+	}
+	digests, err := f.Store.ListFrictionDigests(ctx, from, p.LastSeenDate)
+	if err != nil {
+		return friction.Signal{}, "", frictiondb.FrictionPattern{}, err
+	}
+	dateSet := make(map[string]bool, len(digests)+1)
+	for _, d := range digests {
+		dateSet[d.Date] = true
+	}
+	dateSet[p.LastSeenDate] = true
+	dates := make([]string, 0, len(dateSet))
+	for d := range dateSet {
+		dates = append(dates, d)
+	}
+	slices.Sort(dates)
+
+	type candidate struct {
+		date string
+		sig  friction.Signal
+		ref  *frictiondb.FrictionCallRef
+	}
+	var (
+		cands      []candidate
+		refs       []frictiondb.FrictionCallRef
+		seenRefs   = make(map[frictiondb.FrictionCallRef]bool)
+		sawStale   bool
+		sawRefusal bool
+	)
+	for _, date := range dates {
+		sigs, rv, err := days.load(ctx, f.Store, date)
+		if err != nil {
+			if errors.Is(err, ErrPatternNotFound) && date != p.LastSeenDate {
+				continue
+			}
+			return friction.Signal{}, "", frictiondb.FrictionPattern{}, err
+		}
+		for _, s := range sigs {
+			if s.Fingerprint() != p.Fingerprint {
+				continue
+			}
+			if signalNeedsRefusalReclassification(s) && !friction.RulesExcludeToolRefusals(cmp.Or(s.RulesVersion, rv)) {
+				sawStale = true
+				continue
+			}
+			if s.Kind == friction.KindError && friction.IsToolRefusalText(s.Text) {
+				sawRefusal = true
+				continue
+			}
+			var ref *frictiondb.FrictionCallRef
+			if s.Kind == friction.KindError && s.SubjectKind != friction.SubjectDiagnostic && s.Ordinal != nil && s.CallIndex != nil {
+				r := frictiondb.FrictionCallRef{
+					SessionID:      s.SubjectID,
+					MessageOrdinal: *s.Ordinal,
+					CallIndex:      *s.CallIndex,
+				}
+				ref = &r
+				if !seenRefs[r] {
+					seenRefs[r] = true
+					refs = append(refs, r)
+				}
+			}
+			cands = append(cands, candidate{date: date, sig: s, ref: ref})
+		}
+	}
+	var denied map[frictiondb.FrictionCallRef]bool
+	if len(refs) > 0 {
+		denied, err = f.Store.DeniedFrictionCalls(ctx, refs)
+		if err != nil {
+			return friction.Signal{}, "", frictiondb.FrictionPattern{}, err
+		}
+	}
+
+	verifiedSubjects := make(map[string]bool)
+	verifiedByDate := make(map[string][]friction.Signal)
+	verifiedOccurrences := 0
+	earliestDate := ""
+	latestDate := ""
+	for _, c := range cands {
+		if c.ref != nil && denied[*c.ref] {
+			sawRefusal = true
+			continue
+		}
+		verifiedOccurrences++
+		verifiedSubjects[c.sig.SubjectID] = true
+		verifiedByDate[c.date] = append(verifiedByDate[c.date], c.sig)
+		if earliestDate == "" || c.date < earliestDate {
+			earliestDate = c.date
+		}
+		if c.date > latestDate {
+			latestDate = c.date
+		}
+	}
+	if latestDate == "" {
+		if auto {
+			return friction.Signal{}, "", frictiondb.FrictionPattern{}, errStaleRefusalRules
+		}
+		if sawRefusal {
+			return friction.Signal{}, "", frictiondb.FrictionPattern{}, fmt.Errorf("%w: refused tool call", ErrNotFileable)
+		}
+		if sawStale {
+			return friction.Signal{}, "", frictiondb.FrictionPattern{}, errStaleRefusalRules
+		}
+		return friction.Signal{}, "", frictiondb.FrictionPattern{}, fmt.Errorf("%w: not in the %s digest", ErrPatternNotFound, p.LastSeenDate)
+	}
+
+	sig, _ := lastOccurrence(verifiedByDate[latestDate], p)
+	if auto && since != "" && latestDate < since {
+		return friction.Signal{}, "", frictiondb.FrictionPattern{}, errStaleRefusalRules
+	}
+	if auto && minSessions > 1 && signalNeedsRefusalReclassification(sig) && len(verifiedSubjects) < minSessions {
+		return friction.Signal{}, "", frictiondb.FrictionPattern{}, errStaleRefusalRules
+	}
+	display := p
+	if signalNeedsRefusalReclassification(sig) {
+		display.OccurrenceCount = min(p.OccurrenceCount, verifiedOccurrences)
+		display.SessionCount = min(p.SessionCount, len(verifiedSubjects))
+		if earliestDate > display.FirstSeenDate {
+			display.FirstSeenDate = earliestDate
+		}
+	}
+	return sig, latestDate, display, nil
 }
 
 // dailySignals reuses decoded signals until a pass sees a new build of the day.
 type dailySignals map[string]dailyBuild
 
 type dailyBuild struct {
-	runID   string
-	signals []friction.Signal
+	runID        string
+	rulesVersion string
+	signals      []friction.Signal
 }
 
-func (days dailySignals) load(ctx context.Context, store Store, date string) ([]friction.Signal, error) {
+func (days dailySignals) load(ctx context.Context, store Store, date string) ([]friction.Signal, string, error) {
 	d, err := store.GetFrictionDigest(ctx, date)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if d == nil {
-		return nil, fmt.Errorf("%w: no digest for %s", ErrPatternNotFound, date)
+		return nil, "", fmt.Errorf("%w: no digest for %s", ErrPatternNotFound, date)
 	}
 	if build, ok := days[date]; ok && build.runID == d.RunID {
-		return build.signals, nil
+		return build.signals, build.rulesVersion, nil
 	}
 	snap, err := review.DecodeSnapshot(d.SnapshotJSON)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	rv := cmp.Or(d.RulesVersion, snap.RulesVersion)
 	if days != nil {
-		days[date] = dailyBuild{runID: d.RunID, signals: snap.Signals}
+		days[date] = dailyBuild{runID: d.RunID, rulesVersion: rv, signals: snap.Signals}
 	}
-	return snap.Signals, nil
+	return snap.Signals, rv, nil
 }
 
 // lastOccurrence picks the signal p was last seen as. Error and workaround
@@ -390,7 +544,7 @@ func lastOccurrence(sigs []friction.Signal, p frictiondb.FrictionPattern) (frict
 				score = 2
 			}
 		}
-		if score >= bestScore {
+		if score > bestScore || (score == bestScore && (bestScore < 0 || !sig.OccurredAt.Before(best.OccurredAt))) {
 			best, bestScore = sig, score
 		}
 	}

@@ -137,9 +137,19 @@ func BuildSessionInput(subjectID string, dims Dims, isSubAgent bool, msgs []RawM
 		if c.EventStatus != "" && c.LastEventContent != "" {
 			text = c.LastEventContent
 		}
+		failed := signals.IsFailure(c.row())
+		if failed && isToolRefusal(c.EventStatus, text) {
+			in.Interruptions = append(in.Interruptions, Message{
+				Ordinal:   c.MessageOrdinal,
+				Role:      "tool",
+				CallIndex: c.CallIndex,
+				Timestamp: callTime(c),
+			})
+			failed = false
+		}
 		in.Messages = append(in.Messages, Message{
 			Ordinal: c.MessageOrdinal, Role: "tool", Text: text,
-			Failed:   signals.IsFailure(c.row()),
+			Failed:   failed,
 			ToolName: c.ToolName, NoiseName: NoiseToolName(c.ToolName, c.Category),
 			CallIndex: c.CallIndex, Timestamp: callTime(c),
 		})
@@ -189,6 +199,18 @@ func BuildSessionInput(subjectID string, dims Dims, isSubAgent bool, msgs []RawM
 	for _, c := range calls {
 		row := c.row()
 		row.SourceSubtype = derivedEvents[c.MessageOrdinal]
+		text := c.ResultContent
+		if c.EventStatus != "" && c.LastEventContent != "" {
+			text = c.LastEventContent
+		}
+		if signals.IsFailure(row) && (isToolRefusal(c.EventStatus, text) || strings.TrimSpace(text) == "") {
+			// User tool refusals—and failed tool calls whose output is blank or
+			// was stripped by transcript-only archiving or payload retention—
+			// cannot be distinguished from refusals and are omitted from
+			// pattern detectors (retry_loop, edit_churn, runaway_loop,
+			// iteration_runaway, compaction span).
+			continue
+		}
 		in.Patterns.Calls = append(in.Patterns.Calls, row)
 		in.Patterns.CallTimes = append(in.Patterns.CallTimes, callTime(c))
 		if row.SourceSubtype != "" {

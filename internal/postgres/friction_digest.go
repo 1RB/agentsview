@@ -168,7 +168,103 @@ func (s *Store) FrictionPendingDates(ctx context.Context, first, last string, lo
 		}
 		dates[ts.In(loc).Format("2006-01-02")] = true
 	}
-	return slices.Sorted(maps.Keys(dates)), rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := s.addUpgradedFrictionDigestDates(ctx, last, dates); err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(dates)), nil
+}
+
+// addUpgradedFrictionDigestDates adds saved digests on or before last that
+// still carry pre-v13 rules, signals, or member sessions whose sessions have
+// since been backfilled and pushed under current rules, so normal CatchUp
+// refreshes them without a manual rebuild.
+func (s *Store) addUpgradedFrictionDigestDates(
+	ctx context.Context, last string, dates map[string]bool,
+) error {
+	currentToken := `"rules_version":"` + friction.RulesVersion + `"`
+	rows, err := s.pg.QueryContext(ctx, `
+		SELECT d.date, d.rules_version, d.snapshot_json
+		FROM friction_digests d
+		WHERE d.date <= $1
+		  AND (
+			d.rules_version <> $2
+			OR d.snapshot_json LIKE '%"pending_rule_subjects":[%'
+			OR replace(d.snapshot_json, $3, '') LIKE '%"rules_version":"%'
+		  )`, last, friction.RulesVersion, currentToken)
+	if err != nil {
+		return fmt.Errorf("checking upgraded friction digests: %w", err)
+	}
+	defer rows.Close()
+	type candidate struct {
+		date         string
+		rulesVersion string
+		snapshotJSON []byte
+	}
+	var cands []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.date, &c.rulesVersion, &c.snapshotJSON); err != nil {
+			return err
+		}
+		if !dates[c.date] {
+			cands = append(cands, c)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, c := range cands {
+		if !friction.RulesExcludeToolRefusals(c.rulesVersion) {
+			var hasUpgraded bool
+			if err := s.pg.QueryRowContext(ctx, `
+				SELECT EXISTS (
+					SELECT 1
+					FROM friction_digest_sessions ds
+					JOIN sessions s ON s.id = ds.subject_id
+					WHERE ds.date = $1 AND ds.subject_kind = 'session'
+					  AND s.deleted_at IS NULL
+					  AND s.friction_rules_version IN ($2, $3)
+				)`, c.date, friction.RulesVersion, friction.SkippedRulesVersion,
+			).Scan(&hasUpgraded); err != nil {
+				return fmt.Errorf("checking upgraded members for %s: %w", c.date, err)
+			}
+			if hasUpgraded {
+				dates[c.date] = true
+			}
+			continue
+		}
+		if !friction.RulesVersionCurrent(c.rulesVersion) {
+			continue
+		}
+		staleIDs := friction.StaleRefusalSnapshotSubjectIDs(c.snapshotJSON)
+		if len(staleIDs) == 0 {
+			continue
+		}
+		var hasUpgraded bool
+		if err := s.pg.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM sessions
+				WHERE deleted_at IS NULL
+				  AND friction_rules_version IN ($1, $2)
+				  AND id = ANY($3)
+			)`, friction.RulesVersion, friction.SkippedRulesVersion, staleIDs,
+		).Scan(&hasUpgraded); err != nil {
+			return fmt.Errorf("checking upgraded mixed-version members for %s: %w", c.date, err)
+		}
+		if hasUpgraded {
+			dates[c.date] = true
+		}
+	}
+	return nil
 }
 
 const frictionSubjectsSQL = `

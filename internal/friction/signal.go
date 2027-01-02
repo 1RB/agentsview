@@ -4,6 +4,7 @@
 package friction
 
 import (
+	"encoding/json/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,7 +15,7 @@ import (
 
 // RulesVersion identifies the finding rule set. Bump it whenever the
 // persisted output can change for the same input.
-const RulesVersion = "friction-v13"
+const RulesVersion = "friction-v14"
 
 // SkippedRulesVersion marks a session over the review budget: current, so
 // backfill leaves it alone, but never reviewed.
@@ -25,6 +26,55 @@ const SkippedRulesVersion = RulesVersion + ":skipped"
 // friction-vN rules, so a build never overwrites findings it cannot read.
 func RulesVersionCurrent(version string) bool {
 	return rulesNumber(version) >= rulesNumber(RulesVersion)
+}
+
+// RulesMaskSessionSignals reports whether a digest built under version already
+// stores session signals and their rendered Markdown with secrets masked
+// (introduced in friction-v12).
+func RulesMaskSessionSignals(version string) bool {
+	return rulesNumber(version) >= 12
+}
+
+// RulesExcludeToolRefusals reports whether a digest built under version
+// already reclassified user tool-call refusals as interruptions rather than
+// tool errors (introduced in friction-v13).
+func RulesExcludeToolRefusals(version string) bool {
+	return rulesNumber(version) >= 13
+}
+
+// StaleRefusalSnapshotSubjectIDs returns the distinct non-diagnostic session IDs
+// whose signals or membership inside snapshotJSON were stamped with rules older
+// than friction-v13 (before tool-refusal exclusion).
+func StaleRefusalSnapshotSubjectIDs(snapshotJSON []byte) []string {
+	var snap struct {
+		PendingRuleSubjects []string `json:"pending_rule_subjects"`
+		Signals             []struct {
+			SubjectID    string `json:"subject_id"`
+			SubjectKind  string `json:"subject_kind"`
+			RulesVersion string `json:"rules_version"`
+		} `json:"signals"`
+	}
+	if len(snapshotJSON) == 0 || json.Unmarshal(snapshotJSON, &snap) != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, id := range snap.PendingRuleSubjects {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, s := range snap.Signals {
+		if s.SubjectID == "" || s.SubjectKind == SubjectDiagnostic {
+			continue
+		}
+		if s.RulesVersion != "" && !RulesExcludeToolRefusals(s.RulesVersion) && !seen[s.SubjectID] {
+			seen[s.SubjectID] = true
+			out = append(out, s.SubjectID)
+		}
+	}
+	return out
 }
 
 // rulesNumber returns N from friction-vN, with or without the :skipped tag,
@@ -121,11 +171,12 @@ type Signal struct {
 	// detector truncation limit and shortened below that limit when masking an
 	// earlier secret, so Markdown rendering still masks a truncated tail after
 	// display sanitization.
-	Truncated  bool
-	Ordinal    *int
-	CallIndex  *int
-	OccurredAt time.Time
-	Seq        int
+	Truncated    bool
+	Ordinal      *int
+	CallIndex    *int
+	OccurredAt   time.Time
+	Seq          int
+	RulesVersion string // optional per-signal rules version when older than the digest's
 }
 
 // Message is one entry of the detector stream with content flattened to text.

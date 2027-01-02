@@ -34,6 +34,9 @@ type ServeRuntimeOptions struct {
 	// Listener holds the serve port from ClaimServeRuntimeConfig. When it is
 	// nil the server binds cfg.Host and cfg.Port itself.
 	Listener net.Listener
+	// Started already answers on the serve port. The server takes its place
+	// instead of using Listener.
+	Started *server.StartupServer
 }
 
 type ServeRuntime struct {
@@ -162,6 +165,10 @@ func StartServerWithOptionalCaddy(
 	}
 	serveErrCh := make(chan error, 1)
 	go func() {
+		if opts.Started != nil {
+			serveErrCh <- srv.ServeStarted(opts.Started)
+			return
+		}
 		if opts.Listener != nil {
 			serveErrCh <- srv.Serve(opts.Listener)
 			return

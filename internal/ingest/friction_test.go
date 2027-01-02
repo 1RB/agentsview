@@ -65,14 +65,15 @@ func TestComputeSessionFrictionBoundsErrorFindingText(t *testing.T) {
 func TestErrorGroupNeedsReadableFailureBody(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name     string
-		summary  string
-		terminal db.ToolResultEvent
+		name        string
+		summary     string
+		terminal    db.ToolResultEvent
+		wantSkipped bool
 	}{
-		{"withheld", "", db.ToolResultEvent{Status: "errored", ContentLength: 80}},
-		{"body omitted from final event", "prior running output", db.ToolResultEvent{Status: "errored"}},
-		{"excerpt marker", "", db.ToolResultEvent{Status: "errored", Content: "shared prefix" + friction.TruncatedMarker}},
-		{"known incomplete body", "", db.ToolResultEvent{Status: "errored", Content: "shared prefix", ContentLength: 90}},
+		{"withheld", "", db.ToolResultEvent{Status: "errored", ContentLength: 80}, true},
+		{"body omitted from final event", "prior running output", db.ToolResultEvent{Status: "errored"}, false},
+		{"excerpt marker", "", db.ToolResultEvent{Status: "errored", Content: "shared prefix" + friction.TruncatedMarker}, false},
+		{"known incomplete body", "", db.ToolResultEvent{Status: "errored", Content: "shared prefix", ContentLength: 90}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -82,6 +83,10 @@ func TestErrorGroupNeedsReadableFailureBody(t *testing.T) {
 				}},
 			}}, nil, FrictionOptions{})
 			require.NoError(t, err)
+			if tt.wantSkipped {
+				assert.Empty(t, u.Findings, "blank failed tool results are suppressed as noise")
+				return
+			}
 			require.Len(t, u.Findings, 1)
 			assert.Nil(t, u.Findings[0].ErrorGroupKey, "keep the finding as a singleton")
 		})

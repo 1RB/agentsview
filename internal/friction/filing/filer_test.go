@@ -572,3 +572,547 @@ func TestWorkaroundSentenceBoundary(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, req.Body, sentence+friction.TruncatedMarker)
 }
+
+func TestFileRefusesSavedToolRefusalErrorFromOldDigest(t *testing.T) {
+	refusal := friction.Signal{
+		Kind: friction.KindError, SubjectID: "claude:s1", SubjectKind: friction.SubjectSession,
+		Detector: friction.DetectorError, ToolName: "ExitPlanMode", Ordinal: new(4),
+		Text: "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\nLet's discuss private notes first.",
+	}
+	s := katatest.New(t)
+	f, _ := newFiler(t, s, katatest.DefaultProjectName, refusal)
+
+	_, err := f.Preview(t.Context(), refusal.Fingerprint())
+	require.ErrorIs(t, err, filing.ErrNotFileable)
+	_, err = f.File(t.Context(), refusal.Fingerprint())
+	require.ErrorIs(t, err, filing.ErrNotFileable)
+	assert.Empty(t, s.RequestsMatching(http.MethodPost, "/issues"))
+}
+
+func TestFileRefusesArchivedDeniedToolCallFromOldDigest(t *testing.T) {
+	deniedSig := friction.Signal{
+		Kind: friction.KindError, SubjectID: "openhands:s1", SubjectKind: friction.SubjectSession,
+		Detector: friction.DetectorError, ToolName: "terminal",
+		Ordinal: new(1), CallIndex: new(0),
+		Text: "do not touch production before the announcement",
+	}
+	s := katatest.New(t)
+	f, d := newFiler(t, s, katatest.DefaultProjectName, deniedSig)
+	dbtest.SeedSession(t, d, deniedSig.SubjectID, "proj")
+	_, err := d.Writer().Exec(t.Context(), `
+		INSERT INTO tool_result_events (
+			session_id, tool_call_message_ordinal, call_index, source, status, content, content_length, event_index
+		) VALUES (?, ?, ?, 'UserRejectObservation', 'denied', ?, ?, 0)`,
+		deniedSig.SubjectID, *deniedSig.Ordinal, *deniedSig.CallIndex, deniedSig.Text, len(deniedSig.Text))
+	require.NoError(t, err)
+
+	_, err = f.Preview(t.Context(), deniedSig.Fingerprint())
+	require.ErrorIs(t, err, filing.ErrNotFileable)
+	_, err = f.File(t.Context(), deniedSig.Fingerprint())
+	require.ErrorIs(t, err, filing.ErrNotFileable)
+	assert.Empty(t, s.RequestsMatching(http.MethodPost, "/issues"))
+}
+
+func TestFileRefusesPreV13ErrorAfterReplaceSessionMessages(t *testing.T) {
+	deniedSig := friction.Signal{
+		Kind: friction.KindError, SubjectID: "openhands:s1", SubjectKind: friction.SubjectSession,
+		Detector: friction.DetectorError, ToolName: "terminal",
+		Ordinal: new(1), CallIndex: new(0),
+		Text: "do not touch production before the announcement",
+	}
+	s := katatest.New(t)
+	f, d := newFiler(t, s, katatest.DefaultProjectName, deniedSig)
+	// Simulate a v12 digest saved before friction-v13 tool-refusal exclusion,
+	// whose tool_result_events row was later removed by ReplaceSessionMessages.
+	_, err := d.Writer().Exec(t.Context(),
+		`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date = ?`, digestDate)
+	require.NoError(t, err)
+
+	_, err = f.Preview(t.Context(), deniedSig.Fingerprint())
+	require.ErrorIs(t, err, filing.ErrNotFileable)
+	_, err = f.File(t.Context(), deniedSig.Fingerprint())
+	require.ErrorIs(t, err, filing.ErrNotFileable)
+	assert.Contains(t, err.Error(), "source machine")
+	assert.Empty(t, s.RequestsMatching(http.MethodPost, "/issues"))
+}
+
+func TestFileRefusesPreV13SignalInV13Digest(t *testing.T) {
+	staleSig := friction.Signal{
+		Kind: friction.KindError, SubjectID: "openhands:old", SubjectKind: friction.SubjectSession,
+		Detector: friction.DetectorError, ToolName: "terminal",
+		Ordinal: new(1), CallIndex: new(0),
+		Text: "do not touch production before the announcement", RulesVersion: "friction-v12",
+	}
+	s := katatest.New(t)
+	f, _ := newFiler(t, s, katatest.DefaultProjectName, staleSig)
+
+	_, err := f.Preview(t.Context(), staleSig.Fingerprint())
+	require.ErrorIs(t, err, filing.ErrNotFileable)
+	_, err = f.File(t.Context(), staleSig.Fingerprint())
+	require.ErrorIs(t, err, filing.ErrNotFileable)
+	assert.Empty(t, s.RequestsMatching(http.MethodPost, "/issues"))
+}
+
+func TestReconcileMaxNewSkipsStaleErrorWithoutStalling(t *testing.T) {
+	stale1 := friction.Signal{
+		Kind: friction.KindError, SubjectID: "openhands:old1", SubjectKind: friction.SubjectSession,
+		Detector: friction.DetectorError, ToolName: "terminal",
+		Ordinal: new(1), CallIndex: new(0),
+		Text: "private refusal text", RulesVersion: "friction-v12",
+	}
+	stale2 := stale1
+	stale2.SubjectID = "openhands:old2"
+	current := toolError("go: cannot find main module", "claude:cur")
+
+	s := katatest.New(t)
+	f, _ := newFiler(t, s, katatest.DefaultProjectName, stale1, stale2, current)
+
+	rep, err := f.Reconcile(t.Context(), filing.Policy{
+		Kinds:  []friction.Kind{friction.KindError},
+		Since:  digestDate,
+		MaxNew: 1,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, rep.Created, "higher-ranked stale error must not starve current error under MaxNew=1")
+	assert.Zero(t, rep.NeedsPerson)
+	reqs := s.RequestsMatching(http.MethodPost, "/issues")
+	require.Len(t, reqs, 1)
+	assert.Contains(t, string(reqs[0].Body), "cannot find main module")
+	assert.NotContains(t, string(reqs[0].Body), "private refusal text")
+}
+
+func TestFileAndReconcileGuardPreV13ToolPatterns(t *testing.T) {
+	patternSig := func(sid, label, text, rulesVersion string) friction.Signal {
+		return friction.Signal{
+			Kind: friction.KindPattern, SubjectID: sid, SubjectKind: friction.SubjectSession,
+			Detector: friction.PatternDetector(label), Label: label,
+			Text: text, Ordinal: new(2), RulesVersion: rulesVersion,
+		}
+	}
+
+	t.Run("pre-v13 digest blocks tool patterns but allows context_pressure", func(t *testing.T) {
+		retryLoop := patternSig("claude:s1", friction.PatternRetryLoop, "retry loop: `Edit` called 3 times with identical arguments", "")
+		editChurn := patternSig("claude:s1", friction.PatternEditChurn, "edit churn: `demo.go` edited 3 times within 10 messages", "")
+		runaway := patternSig("claude:s1", friction.PatternRunawayLoop, "runaway tool loop: 11 tool calls with repeated failures", "")
+		pressure := patternSig("claude:s2", friction.PatternContextPressure, "context pressure: peak 92% of the model window", "")
+
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, retryLoop, editChurn, runaway, pressure)
+		_, err := d.Writer().Exec(t.Context(),
+			`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date = ?`, digestDate)
+		require.NoError(t, err)
+
+		for _, sig := range []friction.Signal{retryLoop, editChurn, runaway} {
+			_, err := f.Preview(t.Context(), sig.Fingerprint())
+			require.ErrorIs(t, err, filing.ErrNotFileable, sig.Label)
+			_, err = f.File(t.Context(), sig.Fingerprint())
+			require.ErrorIs(t, err, filing.ErrNotFileable, sig.Label)
+			assert.Contains(t, err.Error(), "source machine", sig.Label)
+		}
+
+		rep, err := f.Reconcile(t.Context(), filing.Policy{
+			Kinds:  []friction.Kind{friction.KindPattern},
+			Since:  digestDate,
+			MaxNew: 1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rep.Created, "context_pressure should still file when tool patterns are skipped")
+		assert.Zero(t, rep.NeedsPerson)
+		reqs := s.RequestsMatching(http.MethodPost, "/issues")
+		require.Len(t, reqs, 1)
+		assert.Contains(t, string(reqs[0].Body), "context pressure")
+	})
+
+	t.Run("v13 digest blocks v11 and v12 tool patterns but files v13 patterns", func(t *testing.T) {
+		v11Retry := patternSig("claude:v11", friction.PatternRetryLoop, "retry loop: `Edit` called 3 times with identical arguments", "friction-v11")
+		v12Churn := patternSig("claude:v12", friction.PatternEditChurn, "edit churn: `demo.go` edited 3 times within 10 messages", "friction-v12")
+		v13Runaway := patternSig("claude:v13", friction.PatternRunawayLoop, "runaway tool loop: 11 tool calls with repeated failures", "")
+
+		s := katatest.New(t)
+		f, _ := newFiler(t, s, katatest.DefaultProjectName, v11Retry, v12Churn, v13Runaway)
+
+		for _, sig := range []friction.Signal{v11Retry, v12Churn} {
+			_, err := f.Preview(t.Context(), sig.Fingerprint())
+			require.ErrorIs(t, err, filing.ErrNotFileable, sig.Label)
+			_, err = f.File(t.Context(), sig.Fingerprint())
+			require.ErrorIs(t, err, filing.ErrNotFileable, sig.Label)
+		}
+
+		rep, err := f.Reconcile(t.Context(), filing.Policy{
+			Kinds:  []friction.Kind{friction.KindPattern},
+			Since:  digestDate,
+			MaxNew: 1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rep.Created)
+		assert.Zero(t, rep.NeedsPerson)
+		reqs := s.RequestsMatching(http.MethodPost, "/issues")
+		require.Len(t, reqs, 1)
+		assert.Contains(t, string(reqs[0].Body), "runaway tool loop")
+	})
+}
+
+func TestReconcileMinSessionsIgnoresStaleDenials(t *testing.T) {
+	t.Run("same day v12 denial plus one genuine v13 error does not meet min_sessions=2", func(t *testing.T) {
+		staleDenial := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:v12", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0),
+			Text: "permission denied", RulesVersion: "friction-v12",
+		}
+		genuine := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(2), CallIndex: new(0),
+			Text: "permission denied",
+		}
+		s := katatest.New(t)
+		f, _ := newFiler(t, s, katatest.DefaultProjectName, staleDenial, genuine)
+
+		rep, err := f.Reconcile(t.Context(), filing.Policy{
+			Kinds:       []friction.Kind{friction.KindError},
+			Since:       digestDate,
+			MinSessions: 2,
+			MaxNew:      1,
+		})
+		require.NoError(t, err)
+		assert.Zero(t, rep.Created)
+		assert.Zero(t, rep.NeedsPerson)
+		assert.Empty(t, s.RequestsMatching(http.MethodPost, "/issues"))
+	})
+
+	t.Run("cross day v12 denial plus one genuine v13 error waits until second genuine v13 session", func(t *testing.T) {
+		const nextDate = "2026-09-15"
+		staleDenial := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:v12", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0),
+			Text: "command rejected",
+		}
+		genuine1 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13-a", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(2), CallIndex: new(0),
+			Text: "command rejected",
+		}
+		genuine2 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13-b", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(3), CallIndex: new(0),
+			Text: "command rejected",
+		}
+
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, staleDenial)
+		_, err := d.Writer().Exec(t.Context(),
+			`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date = ?`, digestDate)
+		require.NoError(t, err)
+		seedDigestRevision(t, d, nextDate, 1, genuine1)
+
+		rep, err := f.Reconcile(t.Context(), filing.Policy{
+			Kinds:       []friction.Kind{friction.KindError},
+			Since:       digestDate,
+			MinSessions: 2,
+			MaxNew:      1,
+		})
+		require.NoError(t, err)
+		assert.Zero(t, rep.Created)
+		assert.Zero(t, rep.NeedsPerson)
+		assert.Empty(t, s.RequestsMatching(http.MethodPost, "/issues"))
+
+		seedDigestRevision(t, d, nextDate, 2, genuine1, genuine2)
+		rep, err = f.Reconcile(t.Context(), filing.Policy{
+			Kinds:       []friction.Kind{friction.KindError},
+			Since:       digestDate,
+			MinSessions: 2,
+			MaxNew:      1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rep.Created)
+	})
+
+	t.Run("rebuilt digest that dropped v12 denial plus one genuine v13 error does not meet min_sessions=2", func(t *testing.T) {
+		const nextDate = "2026-09-15"
+		staleDenial := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:v12-drop", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0),
+			Text: "rebuild-dropped denial text",
+		}
+		genuine := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13-only", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(2), CallIndex: new(0),
+			Text: "rebuild-dropped denial text",
+		}
+
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, staleDenial)
+		_, err := d.Writer().Exec(t.Context(),
+			`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date = ?`, digestDate)
+		require.NoError(t, err)
+
+		// Rebuild digestDate without the denial (now reclassified as interruption),
+		// leaving historical session_count=1 in friction_patterns, then add one
+		// genuine v13 error on nextDate (pushing stored session_count to 2).
+		seedDigestRevision(t, d, digestDate, 2)
+		seedDigestRevision(t, d, nextDate, 1, genuine)
+		require.Equal(t, 2, patternRow(t, d, genuine.Fingerprint()).SessionCount)
+
+		rep, err := f.Reconcile(t.Context(), filing.Policy{
+			Kinds:       []friction.Kind{friction.KindError},
+			Since:       digestDate,
+			MinSessions: 2,
+			MaxNew:      1,
+		})
+		require.NoError(t, err)
+		assert.Zero(t, rep.Created)
+		assert.Zero(t, rep.NeedsPerson)
+		assert.Empty(t, s.RequestsMatching(http.MethodPost, "/issues"))
+	})
+
+	t.Run("later v12 denial does not suppress two genuine v13 errors", func(t *testing.T) {
+		genuine1 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13-1", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0),
+			Text: "real build failure", RulesVersion: friction.RulesVersion,
+		}
+		genuine2 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13-2", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(2), CallIndex: new(0),
+			Text: "real build failure", RulesVersion: friction.RulesVersion,
+		}
+		laterStale := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:v12-late", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(3), CallIndex: new(0),
+			Text: "real build failure", RulesVersion: "friction-v12",
+		}
+
+		s := katatest.New(t)
+		// Put laterStale last so pattern.LastSubjectID points to the v12 denial.
+		f, d := newFiler(t, s, katatest.DefaultProjectName, genuine1, genuine2, laterStale)
+		require.Equal(t, "openhands:v12-late", patternRow(t, d, genuine1.Fingerprint()).LastSubjectID)
+
+		rep, err := f.Reconcile(t.Context(), filing.Policy{
+			Kinds:       []friction.Kind{friction.KindError},
+			Since:       digestDate,
+			MinSessions: 2,
+			MaxNew:      1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rep.Created)
+		link := patternIssue(t, d, genuine1.Fingerprint())
+		require.NotNil(t, link)
+		body := mustIssue(t, s, link.IssueUID).Body
+		assert.NotContains(t, body, "openhands:v12-late")
+		assert.Contains(t, body, "/sessions/claude/v13-2?msg=2")
+	})
+
+	t.Run("vanished v12 denials do not mark needs_person and block future genuine v13 filings", func(t *testing.T) {
+		const nextDate = "2026-09-15"
+		denial1 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:v12-a", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0),
+			Text: "vanished denial text",
+		}
+		denial2 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:v12-b", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(2), CallIndex: new(0),
+			Text: "vanished denial text",
+		}
+		genuine1 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13-next-a", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0),
+			Text: "vanished denial text",
+		}
+		genuine2 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13-next-b", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(2), CallIndex: new(0),
+			Text: "vanished denial text",
+		}
+
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, denial1, denial2)
+		_, err := d.Writer().Exec(t.Context(),
+			`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date = ?`, digestDate)
+		require.NoError(t, err)
+
+		// Rebuild digestDate with the denials reclassified away, then run Reconcile.
+		seedDigestRevision(t, d, digestDate, 2)
+		rep, err := f.Reconcile(t.Context(), filing.Policy{
+			Kinds:       []friction.Kind{friction.KindError},
+			Since:       digestDate,
+			MinSessions: 2,
+			MaxNew:      1,
+		})
+		require.NoError(t, err)
+		assert.Zero(t, rep.Created)
+		assert.Zero(t, rep.NeedsPerson)
+		assert.Nil(t, patternRow(t, d, denial1.Fingerprint()).Filing)
+
+		// Next day: two genuine v13 errors with identical text must still file.
+		seedDigestRevision(t, d, nextDate, 1, genuine1, genuine2)
+		rep, err = f.Reconcile(t.Context(), filing.Policy{
+			Kinds:       []friction.Kind{friction.KindError},
+			Since:       digestDate,
+			MinSessions: 2,
+			MaxNew:      1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rep.Created)
+	})
+
+	t.Run("later v12 denial does not pull out-of-window genuine v13 errors into Since", func(t *testing.T) {
+		const (
+			oldDate    = "2026-10-02"
+			windowDate = "2026-10-10"
+		)
+		genuine1 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13-old-1", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0),
+			Text: "out-of-window error", OccurredAt: time.Date(2026, 10, 2, 10, 0, 0, 0, time.UTC),
+		}
+		genuine2 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:v13-old-2", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(2), CallIndex: new(0),
+			Text: "out-of-window error", OccurredAt: time.Date(2026, 10, 2, 11, 0, 0, 0, time.UTC),
+		}
+		denial := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:v12-win", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0),
+			Text: "out-of-window error", OccurredAt: time.Date(2026, 10, 10, 9, 0, 0, 0, time.UTC),
+		}
+
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName)
+		seedDigestRevision(t, d, oldDate, 1, genuine1, genuine2)
+		seedDigestRevision(t, d, windowDate, 1, denial)
+		_, err := d.Writer().Exec(t.Context(),
+			`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date = ?`, windowDate)
+		require.NoError(t, err)
+
+		// First while denial is still in the v12 digest, then after denial is
+		// reclassified away on rebuild: Reconcile(Since=2026-10-10) must not
+		// file the October 2 occurrences.
+		for _, step := range []string{"pre-rebuild", "post-rebuild"} {
+			if step == "post-rebuild" {
+				seedDigestRevision(t, d, windowDate, 2)
+			}
+			rep, err := f.Reconcile(t.Context(), filing.Policy{
+				Kinds:       []friction.Kind{friction.KindError},
+				Since:       windowDate,
+				MinSessions: 2,
+				MaxNew:      1,
+			})
+			require.NoError(t, err, step)
+			assert.Zero(t, rep.Created, step)
+			assert.Zero(t, rep.NeedsPerson, step)
+			assert.Empty(t, s.RequestsMatching(http.MethodPost, "/issues"), step)
+		}
+	})
+
+	t.Run("fallback selection prefers latest OccurredAt over session order", func(t *testing.T) {
+		at11 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:a-first-id", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0),
+			Text: "timed failure", OccurredAt: time.Date(2026, 9, 14, 11, 0, 0, 0, time.UTC),
+			RulesVersion: friction.RulesVersion,
+		}
+		at09 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:z-later-id", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(2), CallIndex: new(0),
+			Text: "timed failure", OccurredAt: time.Date(2026, 9, 14, 9, 0, 0, 0, time.UTC),
+			RulesVersion: friction.RulesVersion,
+		}
+		stale14 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:v12-14", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(3), CallIndex: new(0),
+			Text: "timed failure", OccurredAt: time.Date(2026, 9, 14, 14, 0, 0, 0, time.UTC),
+			RulesVersion: "friction-v12",
+		}
+
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, at11, at09, stale14)
+		rep, err := f.Reconcile(t.Context(), filing.Policy{
+			Kinds:       []friction.Kind{friction.KindError},
+			Since:       digestDate,
+			MinSessions: 2,
+			MaxNew:      1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rep.Created)
+		link := patternIssue(t, d, at11.Fingerprint())
+		require.NotNil(t, link)
+		body := mustIssue(t, s, link.IssueUID).Body
+		assert.Contains(t, body, "/sessions/claude/a-first-id?msg=1", "must quote 11:00 error over 09:00")
+		assert.NotContains(t, body, "z-later-id")
+		assert.NotContains(t, body, "v12-14")
+	})
+
+	t.Run("issue body excludes reclassified denials from occurrence and session counts", func(t *testing.T) {
+		const nextDate = "2026-09-15"
+		denial1 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:d1", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0), Text: "counted failure",
+		}
+		denial2 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:d2", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0), Text: "counted failure",
+		}
+		genuine1 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:g1", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(1), CallIndex: new(0), Text: "counted failure",
+		}
+		genuine2 := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:g2", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "Bash",
+			Ordinal: new(2), CallIndex: new(0), Text: "counted failure",
+		}
+
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, denial1, denial2)
+		_, err := d.Writer().Exec(t.Context(),
+			`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date = ?`, digestDate)
+		require.NoError(t, err)
+		// Reclassify both denials away, then record two genuine v13 errors on nextDate.
+		seedDigestRevision(t, d, digestDate, 2)
+		seedDigestRevision(t, d, nextDate, 1, genuine1, genuine2)
+		require.Equal(t, 4, patternRow(t, d, genuine1.Fingerprint()).OccurrenceCount)
+		require.Equal(t, 4, patternRow(t, d, genuine1.Fingerprint()).SessionCount)
+
+		prev, err := f.Preview(t.Context(), genuine1.Fingerprint())
+		require.NoError(t, err)
+		assert.Contains(t, prev.Body, "Seen 2 times in 2 sessions since "+nextDate)
+		assert.NotContains(t, prev.Body, "Seen 4 times")
+
+		rep, err := f.Reconcile(t.Context(), filing.Policy{
+			Kinds:       []friction.Kind{friction.KindError},
+			Since:       digestDate,
+			MinSessions: 2,
+			MaxNew:      1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, rep.Created)
+		link := patternIssue(t, d, genuine1.Fingerprint())
+		require.NotNil(t, link)
+		body := mustIssue(t, s, link.IssueUID).Body
+		assert.Contains(t, body, "Seen 2 times in 2 sessions since "+nextDate)
+		assert.NotContains(t, body, "Seen 4 times")
+	})
+}

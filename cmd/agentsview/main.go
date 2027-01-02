@@ -21,6 +21,7 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/gofrs/flock"
+	"github.com/shirou/gopsutil/v4/mem"
 	"go.kenn.io/agentsview/internal/archivedb"
 	"go.kenn.io/agentsview/internal/archivesource"
 	"go.kenn.io/agentsview/internal/buildinfo"
@@ -174,17 +175,39 @@ type serveOptions struct {
 // through cgo sits outside the limit.
 const serveMemoryLimitBytes = 4 << 30
 
-// applyServeMemoryLimit installs the default soft memory limit unless
-// the operator already set one via GOMEMLIMIT. Only the serve daemon
-// is capped: one-shot CLI commands exit immediately, and the resync
-// worker child returns all memory to the OS when it exits, so a cap
-// would only slow its full-archive rebuild down. The serve daemon passes
-// debug.SetMemoryLimit as setLimit.
-func applyServeMemoryLimit(setLimit func(int64) int64) {
-	if os.Getenv("GOMEMLIMIT") != "" {
-		return
+// Much of the heap during large requests is garbage waiting for a collection.
+// A computer with little memory collects at half the usual growth, which leaves
+// room for other apps. Unlike a lower limit, this scales with the live heap, so
+// it cannot make a large archive collect back to back.
+const (
+	smallComputerMemory  = 32 << 30
+	smallComputerPercent = 50
+)
+
+// computerMemory returns the installed memory in bytes, or zero when the
+// operating system does not report it.
+func computerMemory() uint64 {
+	stat, err := mem.VirtualMemory()
+	if err != nil {
+		log.Printf("reading installed memory: %v", err)
+		return 0
 	}
-	setLimit(serveMemoryLimitBytes)
+	return stat.Total
+}
+
+// applyServeMemoryDefaults installs the soft memory limit and GC percent for a
+// computer with total bytes of memory. GOMEMLIMIT and GOGC each keep the
+// operator's choice. Only the serve daemon is tuned: one-shot CLI commands exit
+// immediately, and the resync worker child returns all memory to the OS when it
+// exits, so a cap would only slow its full-archive rebuild down. The serve
+// daemon passes debug.SetMemoryLimit and debug.SetGCPercent.
+func applyServeMemoryDefaults(total uint64, setLimit func(int64) int64, setPercent func(int) int) {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		setLimit(serveMemoryLimitBytes)
+	}
+	if os.Getenv("GOGC") == "" && total > 0 && total <= smallComputerMemory {
+		setPercent(smallComputerPercent)
+	}
 }
 
 func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restartPort int) error {
@@ -206,7 +229,7 @@ func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restart
 		cfg.NoSync = true
 	}
 	start := time.Now()
-	applyServeMemoryLimit(debug.SetMemoryLimit)
+	applyServeMemoryDefaults(computerMemory(), debug.SetMemoryLimit, debug.SetGCPercent)
 
 	if err := managedcaddy.ValidateServeConfig(cfg); err != nil {
 		cli.Fatal("invalid serve config: %v", err)
@@ -299,7 +322,27 @@ func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restart
 		}
 	}()
 
+	// Claim the port before opening the archive, which can take minutes after an
+	// update, so a browser sees what startup is doing. The owner lock above
+	// means the previous daemon has already released it.
+	var restartExplicitPort *int
+	if cfg.PortExplicit {
+		restartExplicitPort = new(cfg.Port)
+	}
+	preparedCfg, rtOpts, prepErr := daemonctl.PrepareRunServeRuntimeConfig(ctx,
+		cfg, restartPort, startupProgress.SetCaddyProcess,
+	)
+	if prepErr != nil {
+		cli.Fatal("%v", prepErr)
+	}
+	cfg = preparedCfg
+	rtOpts.BasePath = opts.BasePath
 	startupProgress.SetPhase("opening database")
+	rtOpts.Started = daemonctl.ServeStartupPage(ctx, rtOpts.Listener, startupProgress, time.Now)
+	// The app's shutdown closes this too; this covers the returns before it
+	// starts serving.
+	defer rtOpts.Started.Close()
+
 	databaseProgress := syncutil.NewResyncProgressPrinter(os.Stdout, time.Now)
 	database, writeLock, err := daemonctl.OpenServeDBWith(ctx, cfg, func(ctx context.Context, cfg config.Config) (*archivedb.DB, error) {
 		return daemonctl.OpenDBWithOpener(ctx, cfg, db.OpenDaemonWithProgress, func(p db.OpenProgress) {
@@ -640,22 +683,6 @@ func runServe(ctx context.Context, cfg config.Config, opts serveOptions, restart
 			)
 		}
 	}
-	var restartExplicitPort *int
-	if cfg.PortExplicit {
-		restartExplicitPort = new(cfg.Port)
-	}
-	preparedCfg, rtOpts, prepErr := daemonctl.PrepareRunServeRuntimeConfig(ctx,
-		cfg, restartPort, startupProgress.SetCaddyProcess,
-	)
-	if prepErr != nil {
-		cli.Fatal("%v", prepErr)
-	}
-	// The server closes this listener when it shuts down; this covers the
-	// returns before it starts serving.
-	defer rtOpts.Listener.Close()
-	cfg = preparedCfg
-	rtOpts.BasePath = opts.BasePath
-
 	telemetryCapture, startScreenClaimMigration := telemetryCaptureHandler(cfg, telemetryReporter.Enabled(), telemetryReporter.CaptureHandler())
 	srvOpts := []server.Option{
 		server.WithCodexCloudStatus(codexCloudStatus),

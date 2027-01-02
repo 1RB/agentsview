@@ -9,11 +9,11 @@ lives primarily in `internal/filewatch/watcher.go`,
 ## Startup memory
 
 Incremental startup sync and scoped upgrades run in the daemon so new and
-changed sessions can sync while older sessions catch up. They share the
-daemon's Go soft memory limit, which defaults to 4 GiB and can be set with
-`GOMEMLIMIT`; SQLite allocations through cgo sit outside that limit. Full
-rebuilds run in a separate worker that returns its memory on exit.
-Startup signal backfill holds the sync lock for one session at a time.
+changed sessions can sync while older sessions catch up. They share the daemon's
+Go soft memory limit, which defaults to 4 GiB and can be set with `GOMEMLIMIT`;
+SQLite allocations through cgo sit outside that limit. Full rebuilds run in a
+separate worker that returns its memory on exit. Startup signal backfill holds
+the sync lock for one session at a time.
 
 ## Watcher runtime contract
 

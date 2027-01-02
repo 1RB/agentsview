@@ -53,10 +53,8 @@
     {"name":"same full plain text", "members":["plain-a","plain-b"], "occurrence_count":2, "session_count":2},
     {"name":"unknown tool A", "members":["unknown-tool-a"], "occurrence_count":1, "session_count":1, "no_shared_key":true},
     {"name":"unknown tool B", "members":["unknown-tool-b"], "occurrence_count":1, "session_count":1, "no_shared_key":true},
-    {"name":"missing body A", "members":["missing-body-a"], "occurrence_count":1, "session_count":1, "no_shared_key":true},
-    {"name":"missing body B", "members":["missing-body-b"], "occurrence_count":1, "session_count":1, "no_shared_key":true},
     {"name":"same legacy title A", "members":["long-prefix-a"], "occurrence_count":1, "session_count":1},
     {"name":"same legacy title B", "members":["long-prefix-b"], "occurrence_count":1, "session_count":1}
   ],
-  "excluded": ["success-same-text", "expected-noise"]
+  "excluded": ["success-same-text", "expected-noise", "missing-body-a", "missing-body-b"]
 }

@@ -284,3 +284,169 @@ func TestReopenWhenKataNotReady(t *testing.T) {
 		})
 	}
 }
+
+func TestReopenSkipsHistoricalToolRefusalsAndPreV13Errors(t *testing.T) {
+	t.Run("refusal text prefix", func(t *testing.T) {
+		s := katatest.New(t)
+		refusal := friction.Signal{
+			Kind: friction.KindError, SubjectID: "claude:s1", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "ExitPlanMode", Ordinal: new(4),
+			Text: "The user doesn't want to proceed with this tool use. To tell you how to proceed, the user said:\nprivate note",
+		}
+		f, d := newFiler(t, s, katatest.DefaultProjectName, refusal)
+		closed := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+		is := s.AddIssue(katatest.Issue{Title: "issue", Status: "closed", ClosedReason: "done", ClosedAt: &closed})
+		require.NoError(t, d.SaveFrictionIssueLink(t.Context(), frictiondb.FrictionIssueLink{
+			Fingerprint: refusal.Fingerprint(), KataInstanceUID: "instance", KataProjectUID: "project",
+			IssueUID: is.UID, QualifiedID: "agentsview#" + is.ShortID,
+			Source: frictiondb.FrictionIssueSourceManual, LinkedAt: closed,
+		}))
+		seedRecurrenceSignal(t, d, "2026-09-16", "claude:s-post", new(closed.Add(time.Hour)), refusal)
+		n, err := f.Reopen(t.Context(), "2026-09-01", "2026-09-18", nil)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+		assert.Equal(t, "closed", mustIssue(t, s, is.UID).Status)
+	})
+
+	t.Run("archived denied status", func(t *testing.T) {
+		s := katatest.New(t)
+		deniedSig := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:s1", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "terminal",
+			Ordinal: new(1), CallIndex: new(0), Text: "private rejection reason",
+		}
+		f, d := newFiler(t, s, katatest.DefaultProjectName, deniedSig)
+		closed := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+		is := s.AddIssue(katatest.Issue{Title: "issue", Status: "closed", ClosedReason: "done", ClosedAt: &closed})
+		require.NoError(t, d.SaveFrictionIssueLink(t.Context(), frictiondb.FrictionIssueLink{
+			Fingerprint: deniedSig.Fingerprint(), KataInstanceUID: "instance", KataProjectUID: "project",
+			IssueUID: is.UID, QualifiedID: "agentsview#" + is.ShortID,
+			Source: frictiondb.FrictionIssueSourceManual, LinkedAt: closed,
+		}))
+		seedRecurrenceSignal(t, d, "2026-09-16", "openhands:s-post", new(closed.Add(time.Hour)), deniedSig)
+		dbtest.SeedSession(t, d, "openhands:s-post", "proj")
+		_, err := d.Writer().Exec(t.Context(), `
+			INSERT INTO tool_result_events (
+				session_id, tool_call_message_ordinal, call_index, source, status, content, content_length, event_index
+			) VALUES ('openhands:s-post', 1, 0, 'UserRejectObservation', 'denied', 'private rejection reason', 24, 0)`)
+		require.NoError(t, err)
+
+		n, err := f.Reopen(t.Context(), "2026-09-01", "2026-09-18", nil)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+		assert.Equal(t, "closed", mustIssue(t, s, is.UID).Status)
+	})
+
+	t.Run("pre-v13 digest after ReplaceSessionMessages", func(t *testing.T) {
+		s := katatest.New(t)
+		deniedSig := friction.Signal{
+			Kind: friction.KindError, SubjectID: "openhands:s-old", SubjectKind: friction.SubjectSession,
+			Detector: friction.DetectorError, ToolName: "terminal",
+			Ordinal: new(1), CallIndex: new(0), Text: "private rejection reason",
+		}
+		f, d := newFiler(t, s, katatest.DefaultProjectName, deniedSig)
+		closed := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+		is := s.AddIssue(katatest.Issue{Title: "issue", Status: "closed", ClosedReason: "done", ClosedAt: &closed})
+		require.NoError(t, d.SaveFrictionIssueLink(t.Context(), frictiondb.FrictionIssueLink{
+			Fingerprint: deniedSig.Fingerprint(), KataInstanceUID: "instance", KataProjectUID: "project",
+			IssueUID: is.UID, QualifiedID: "agentsview#" + is.ShortID,
+			Source: frictiondb.FrictionIssueSourceManual, LinkedAt: closed,
+		}))
+		seedRecurrenceSignal(t, d, "2026-09-16", "openhands:s-post", new(closed.Add(time.Hour)), deniedSig)
+		_, err := d.Writer().Exec(t.Context(),
+			`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date = '2026-09-16'`)
+		require.NoError(t, err)
+
+		n, err := f.Reopen(t.Context(), "2026-09-01", "2026-09-18", nil)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+		assert.Equal(t, "closed", mustIssue(t, s, is.UID).Status)
+	})
+}
+
+func TestReopenGuardsPreV13ToolPatterns(t *testing.T) {
+	closed := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	patternSig := func(sid, label, text, rulesVersion string) friction.Signal {
+		return friction.Signal{
+			Kind: friction.KindPattern, SubjectID: sid, SubjectKind: friction.SubjectSession,
+			Detector: friction.PatternDetector(label), Label: label,
+			Text: text, Ordinal: new(2), RulesVersion: rulesVersion,
+		}
+	}
+	linkClosed := func(t *testing.T, s *katatest.Server, d *archivedb.DB, fp string) string {
+		t.Helper()
+		is := s.AddIssue(katatest.Issue{Title: "issue", Status: "closed", ClosedReason: "done", ClosedAt: &closed})
+		require.NoError(t, d.SaveFrictionIssueLink(t.Context(), frictiondb.FrictionIssueLink{
+			Fingerprint: fp, KataInstanceUID: "instance", KataProjectUID: "project",
+			IssueUID: is.UID, QualifiedID: "agentsview#" + is.ShortID,
+			Source: frictiondb.FrictionIssueSourceManual, LinkedAt: closed,
+		}))
+		return is.UID
+	}
+
+	t.Run("pre-v13 digest skips tool pattern but reopens context_pressure", func(t *testing.T) {
+		retryLoop := patternSig("claude:s1", friction.PatternRetryLoop, "retry loop: `Edit` called 3 times with identical arguments", "")
+		pressure := patternSig("claude:s2", friction.PatternContextPressure, "context pressure: peak 92% of the model window", "")
+
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, retryLoop, pressure)
+		retryUID := linkClosed(t, s, d, retryLoop.Fingerprint())
+		pressureUID := linkClosed(t, s, d, pressure.Fingerprint())
+
+		seedRecurrenceSignal(t, d, "2026-09-16", retryLoop.SubjectID, new(closed.Add(time.Hour)), retryLoop)
+		seedRecurrenceSignal(t, d, "2026-09-17", pressure.SubjectID, new(closed.Add(2*time.Hour)), pressure)
+		_, err := d.Writer().Exec(t.Context(),
+			`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date IN ('2026-09-16', '2026-09-17')`)
+		require.NoError(t, err)
+
+		n, err := f.Reopen(t.Context(), "2026-09-01", "2026-09-18", nil)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+		assert.Equal(t, "closed", mustIssue(t, s, retryUID).Status)
+		assert.Equal(t, "open", mustIssue(t, s, pressureUID).Status)
+	})
+
+	t.Run("v13 digest skips v11 and v12 tool patterns but reopens v13 pattern", func(t *testing.T) {
+		v11Retry := patternSig("claude:v11", friction.PatternRetryLoop, "retry loop: `Edit` called 3 times with identical arguments", "friction-v11")
+		v12Churn := patternSig("claude:v12", friction.PatternEditChurn, "edit churn: `demo.go` edited 3 times within 10 messages", "friction-v12")
+		v13Runaway := patternSig("claude:v13", friction.PatternRunawayLoop, "runaway tool loop: 11 tool calls with repeated failures", "")
+
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, v11Retry, v12Churn, v13Runaway)
+		v11UID := linkClosed(t, s, d, v11Retry.Fingerprint())
+		v12UID := linkClosed(t, s, d, v12Churn.Fingerprint())
+		v13UID := linkClosed(t, s, d, v13Runaway.Fingerprint())
+
+		seedRecurrenceSignal(t, d, "2026-09-16", v11Retry.SubjectID, new(closed.Add(time.Hour)), v11Retry)
+		seedRecurrenceSignal(t, d, "2026-09-17", v12Churn.SubjectID, new(closed.Add(2*time.Hour)), v12Churn)
+		seedRecurrenceSignal(t, d, "2026-09-18", v13Runaway.SubjectID, new(closed.Add(3*time.Hour)), v13Runaway)
+
+		n, err := f.Reopen(t.Context(), "2026-09-01", "2026-09-18", nil)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+		assert.Equal(t, "closed", mustIssue(t, s, v11UID).Status)
+		assert.Equal(t, "closed", mustIssue(t, s, v12UID).Status)
+		assert.Equal(t, "open", mustIssue(t, s, v13UID).Status)
+	})
+}
+
+func TestReopenSkipsLinkedNonFileableInterruption(t *testing.T) {
+	closed := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	interruption := friction.Signal{
+		Kind: friction.KindInterruption, SubjectID: "claude:s-int", SubjectKind: friction.SubjectSession,
+		Detector: friction.DetectorInterruption, Ordinal: new(2),
+	}
+	s := katatest.New(t)
+	f, d := newFiler(t, s, katatest.DefaultProjectName, interruption)
+	is := s.AddIssue(katatest.Issue{Title: "issue", Status: "closed", ClosedReason: "done", ClosedAt: &closed})
+	_, err := f.Link(t.Context(), interruption.Fingerprint(), is.UID)
+	require.NoError(t, err)
+
+	seedRecurrenceSignal(t, d, "2026-09-16", interruption.SubjectID, new(closed.Add(time.Hour)), interruption)
+	n, err := f.Reopen(t.Context(), "2026-09-01", "2026-09-18", nil)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	got := mustIssue(t, s, is.UID)
+	assert.Equal(t, "closed", got.Status)
+	assert.Empty(t, got.Comments)
+}

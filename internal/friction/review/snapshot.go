@@ -17,6 +17,7 @@ type patternSubject struct {
 type Snapshot struct {
 	friction.DigestSnapshot
 	counted                []patternSubject
+	pendingRuleSubjects    []string
 	Timezone, RulesVersion string
 }
 
@@ -24,43 +25,45 @@ type Snapshot struct {
 // built by earlier versions also hold spend and archive_spend members, which
 // decoding ignores.
 type snapshotWire struct {
-	Counted         []patternSubject    `json:"counted,omitempty"`
-	Date            string              `json:"date"`
-	Timezone        string              `json:"timezone"`
-	RulesVersion    string              `json:"rules_version"`
-	Signals         []signalWire        `json:"signals"`
-	P0Alerts        map[string][]string `json:"p0_alerts"`
-	SessionsScanned int                 `json:"sessions_scanned"`
-	SessionsSkipped []string            `json:"sessions_skipped,omitempty"`
+	Counted             []patternSubject    `json:"counted,omitempty"`
+	PendingRuleSubjects []string            `json:"pending_rule_subjects,omitempty"`
+	Date                string              `json:"date"`
+	Timezone            string              `json:"timezone"`
+	RulesVersion        string              `json:"rules_version"`
+	Signals             []signalWire        `json:"signals"`
+	P0Alerts            map[string][]string `json:"p0_alerts"`
+	SessionsScanned     int                 `json:"sessions_scanned"`
+	SessionsSkipped     []string            `json:"sessions_skipped,omitempty"`
 }
 
 type signalWire struct {
-	Kind        string `json:"kind"`
-	SubjectID   string `json:"subject_id"`
-	SubjectKind string `json:"subject_kind"`
-	Seat        string `json:"seat"`
-	Agent       string `json:"agent"`
-	Machine     string `json:"machine"`
-	Persona     string `json:"persona"`
-	Channel     string `json:"channel"`
-	Detector    string `json:"detector"`
-	Text        string `json:"text"`
-	ToolName    string `json:"tool_name"`
-	Label       string `json:"label"`
-	Evidence    string `json:"evidence"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Truncated   bool   `json:"truncated,omitempty"`
-	Ordinal     *int   `json:"ordinal"`
-	CallIndex   *int   `json:"call_index"`
-	OccurredAt  string `json:"occurred_at"`
-	Seq         int    `json:"seq"`
+	Kind         string `json:"kind"`
+	SubjectID    string `json:"subject_id"`
+	SubjectKind  string `json:"subject_kind"`
+	Seat         string `json:"seat"`
+	Agent        string `json:"agent"`
+	Machine      string `json:"machine"`
+	Persona      string `json:"persona"`
+	Channel      string `json:"channel"`
+	Detector     string `json:"detector"`
+	Text         string `json:"text"`
+	ToolName     string `json:"tool_name"`
+	Label        string `json:"label"`
+	Evidence     string `json:"evidence"`
+	Fingerprint  string `json:"fingerprint,omitempty"`
+	Truncated    bool   `json:"truncated,omitempty"`
+	Ordinal      *int   `json:"ordinal"`
+	CallIndex    *int   `json:"call_index"`
+	OccurredAt   string `json:"occurred_at"`
+	Seq          int    `json:"seq"`
+	RulesVersion string `json:"rules_version,omitempty"`
 }
 
 func EncodeSnapshot(s Snapshot) ([]byte, error) {
 	w := snapshotWire{
 		Date: s.Date, Timezone: s.Timezone, RulesVersion: s.RulesVersion,
 		Signals: make([]signalWire, 0, len(s.Signals)), P0Alerts: s.P0Alerts, SessionsScanned: s.SessionsScanned,
-		SessionsSkipped: s.SessionsSkipped, Counted: s.counted,
+		SessionsSkipped: s.SessionsSkipped, Counted: s.counted, PendingRuleSubjects: s.pendingRuleSubjects,
 	}
 	for _, sig := range s.Signals {
 		sw := signalWire{
@@ -72,6 +75,7 @@ func EncodeSnapshot(s Snapshot) ([]byte, error) {
 			Fingerprint: sig.StoredFingerprint,
 			Truncated:   sig.Truncated,
 			Ordinal:     sig.Ordinal, CallIndex: sig.CallIndex, Seq: sig.Seq,
+			RulesVersion: sig.RulesVersion,
 		}
 		if !sig.OccurredAt.IsZero() {
 			sw.OccurredAt = sig.OccurredAt.UTC().Format(time.RFC3339Nano)
@@ -91,7 +95,7 @@ func DecodeSnapshot(b []byte) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("decoding friction snapshot: %w", err)
 	}
 	s := Snapshot{
-		counted: w.Counted, Date: w.Date, P0Alerts: w.P0Alerts, SessionsScanned: w.SessionsScanned, SessionsSkipped: w.SessionsSkipped, Timezone: w.Timezone, RulesVersion: w.RulesVersion,
+		counted: w.Counted, pendingRuleSubjects: w.PendingRuleSubjects, Date: w.Date, P0Alerts: w.P0Alerts, SessionsScanned: w.SessionsScanned, SessionsSkipped: w.SessionsSkipped, Timezone: w.Timezone, RulesVersion: w.RulesVersion,
 	}
 	for _, sw := range w.Signals {
 		sig := friction.Signal{
@@ -100,6 +104,7 @@ func DecodeSnapshot(b []byte) (Snapshot, error) {
 			Detector: sw.Detector, Text: sw.Text, ToolName: sw.ToolName, Label: sw.Label,
 			Evidence: sw.Evidence, StoredFingerprint: sw.Fingerprint, Truncated: sw.Truncated,
 			Ordinal: sw.Ordinal, CallIndex: sw.CallIndex, Seq: sw.Seq,
+			RulesVersion: sw.RulesVersion,
 		}
 		if sw.OccurredAt != "" {
 			ts, err := time.Parse(time.RFC3339Nano, sw.OccurredAt)
@@ -120,13 +125,13 @@ func DecodeSnapshot(b []byte) (Snapshot, error) {
 // 200-rune entries are redacted without altering surrounding lines or dropping
 // content when a snapshot is empty or from an older format.
 //
-// Snapshots written under current or newer rules already store session signals
+// Snapshots written under friction-v12 or newer already store session signals
 // and their rendered Markdown masked, so only diagnostic signals (whose text is
 // stored unmasked in the snapshot) still need snapshot-assisted matching.
 func RedactDigestMarkdown(snapshotJSON, storedMarkdown []byte) []byte {
 	if snap, err := DecodeSnapshot(snapshotJSON); err == nil && len(snap.Signals) > 0 {
 		sigs := snap.Signals
-		if friction.RulesVersionCurrent(snap.RulesVersion) {
+		if friction.RulesMaskSessionSignals(snap.RulesVersion) {
 			var diags []friction.Signal
 			for _, s := range snap.Signals {
 				if s.Kind == friction.KindDiagnostic {

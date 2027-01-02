@@ -32,12 +32,14 @@ func TestCodexPatchRowsDoNotInterruptRetryFinding(t *testing.T) {
 	var calls []RawToolCall
 	for i := range 3 {
 		status := "errored"
+		result := "exit status 1: patch failed"
 		if i == 0 {
 			status = "completed"
+			result = ""
 		}
 		msgs = append(msgs, RawMessage{Ordinal: 2 * i, Role: "assistant"}, RawMessage{Ordinal: 2*i + 1, Role: "assistant", SourceSubtype: parser.SourceSubtypeCodexPatchEvent})
 		calls = append(calls,
-			RawToolCall{MessageOrdinal: 2 * i, ToolName: "exec", InputJSON: "patch script", EventStatus: status},
+			RawToolCall{MessageOrdinal: 2 * i, ToolName: "exec", InputJSON: "patch script", EventStatus: status, ResultContent: result},
 			RawToolCall{MessageOrdinal: 2*i + 1, ToolName: "apply_patch", InputJSON: "patch"},
 		)
 	}
