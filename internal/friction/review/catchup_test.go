@@ -14,7 +14,10 @@ import (
 	"go.kenn.io/agentsview/internal/db/frictiondb"
 	"go.kenn.io/agentsview/internal/dbtest"
 	"go.kenn.io/agentsview/internal/friction"
+	"go.kenn.io/agentsview/internal/friction/filing"
 	"go.kenn.io/agentsview/internal/friction/review"
+	"go.kenn.io/agentsview/internal/kata"
+	"go.kenn.io/agentsview/internal/kata/katatest"
 )
 
 func reportDates(reps []review.Report) []string {
@@ -361,4 +364,182 @@ func TestRunDryRunOfBuiltDayKeepsItsSessions(t *testing.T) {
 	assert.False(t, preview[0].Written)
 	assert.Equal(t, 1, preview[0].Snapshot.SessionsScanned)
 	assert.Len(t, preview[0].Snapshot.Signals, 1)
+}
+
+func TestCatchUpRefreshesUpgradedPreV13DigestForRetryAndReopen(t *testing.T) {
+	d := dbtest.OpenTestDB(t)
+	occurred := time.Date(2026, 9, 20, 12, 0, 0, 0, time.UTC)
+	closedAt := time.Date(2026, 9, 19, 12, 0, 0, 0, time.UTC)
+	errFinding := func(sid, text, rv string) db.FrictionFinding {
+		f := finding(sid, friction.KindError, friction.DetectorError, text, "", "Bash", 1, 0)
+		f.CallIndex = dbtest.Ptr(0)
+		f.OccurredAt = &occurred
+		f.RulesVersion = rv
+		return f
+	}
+	retryText := "build failed after v12 upgrade"
+	reopenText := "reopen error after v12 upgrade"
+	oldRetryText := "older retry outside backfill window"
+	oldOccurred := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	oldErrFinding := func(sid, rv string) db.FrictionFinding {
+		f := finding(sid, friction.KindError, friction.DetectorError, oldRetryText, "", "Bash", 1, 0)
+		f.CallIndex = dbtest.Ptr(0)
+		f.OccurredAt = &oldOccurred
+		f.RulesVersion = rv
+		return f
+	}
+
+	// Build initial digests on 2026-09-10 (outside BackfillDays=7) and 2026-09-20,
+	// then stamp them as friction-v12 to simulate an archive upgrading from v12.
+	seed(t, d,
+		subject{id: "old-s1", ended: "2026-09-10T12:00:00Z", findings: []db.FrictionFinding{oldErrFinding("old-s1", friction.RulesVersion)}},
+		subject{id: "old-s2", ended: "2026-09-10T13:00:00Z", findings: []db.FrictionFinding{oldErrFinding("old-s2", friction.RulesVersion)}},
+		subject{id: "s1", ended: "2026-09-20T12:00:00Z", findings: []db.FrictionFinding{
+			errFinding("s1", retryText, friction.RulesVersion),
+			errFinding("s1", reopenText, friction.RulesVersion),
+		}},
+		subject{id: "s2", ended: "2026-09-20T13:00:00Z", findings: []db.FrictionFinding{
+			errFinding("s2", retryText, friction.RulesVersion),
+		}},
+	)
+	r := newRunner(d)
+	r.BackfillDays = 7
+	_, err := r.BuildDate(t.Context(), "2026-09-10", review.BuildOptions{})
+	require.NoError(t, err)
+	_, err = r.BuildDate(t.Context(), "2026-09-20", review.BuildOptions{})
+	require.NoError(t, err)
+	_, err = d.Writer().ExecContext(t.Context(),
+		`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date IN ('2026-09-10', '2026-09-20')`)
+	require.NoError(t, err)
+
+	retryFP := errFinding("s1", retryText, friction.RulesVersion).Fingerprint
+	reopenFP := errFinding("s1", reopenText, friction.RulesVersion).Fingerprint
+	oldRetryFP := oldErrFinding("old-s1", friction.RulesVersion).Fingerprint
+
+	pastDue := reviewNow.Add(-time.Hour)
+	for _, fp := range []string{retryFP, oldRetryFP} {
+		require.NoError(t, d.SaveFrictionFilingState(t.Context(), frictiondb.FrictionFilingState{
+			Fingerprint:   fp,
+			State:         frictiondb.FrictionFilingRetry,
+			Attempts:      1,
+			FirstFailedAt: &pastDue,
+			NextAttemptAt: &pastDue,
+			LastError:     "temporary error",
+			UpdatedAt:     pastDue,
+		}))
+	}
+
+	ks := katatest.New(t)
+	conn := kata.NewConn(kata.Config{Enabled: true, Hub: true, Endpoint: ks.Endpoint(), Project: katatest.DefaultProjectName})
+	projUID, err := conn.ProjectUID(t.Context())
+	require.NoError(t, err)
+	closedIssue := ks.AddIssue(katatest.Issue{
+		Title:        "closed issue",
+		Status:       "closed",
+		ClosedReason: "done",
+		ClosedAt:     &closedAt,
+	})
+	require.NoError(t, d.SaveFrictionIssueLink(t.Context(), frictiondb.FrictionIssueLink{
+		Fingerprint:     reopenFP,
+		KataInstanceUID: conn.InstanceUID(),
+		KataProjectUID:  projUID,
+		IssueUID:        closedIssue.UID,
+		QualifiedID:     "test#c1",
+		WebURL:          "https://kata.example.test/issues/c1",
+		Source:          frictiondb.FrictionIssueSourceCreated,
+		LinkedAt:        closedAt,
+	}))
+
+	// Sessions are already backfilled to friction-v13; normal CatchUp must
+	// refresh both pre-v13 digests without a manual rebuild, and a second
+	// CatchUp must be a no-op.
+	reps, err := r.CatchUp(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, reportDates(reps), "2026-09-20")
+	assert.Contains(t, reportDates(reps), "2026-09-10")
+	assert.Equal(t, friction.RulesVersion, stored(t, d, "2026-09-20").RulesVersion)
+	assert.Equal(t, friction.RulesVersion, stored(t, d, "2026-09-10").RulesVersion)
+
+	again, err := r.CatchUp(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, again, "second CatchUp after upgrade refresh must be a no-op")
+
+	f := &filing.Filer{
+		Kata:                 conn,
+		Store:                d,
+		PublicURL:            "https://av.example.test",
+		Now:                  func() time.Time { return reviewNow },
+		EvaluatedOccurrences: map[string]time.Time{},
+	}
+	rep, err := f.Reconcile(t.Context(), filing.Policy{
+		Kinds:       []friction.Kind{friction.KindError},
+		Since:       "2026-09-15",
+		MinSessions: 2,
+		MaxNew:      10,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, rep.Created, "both in-window and older due retries must file after CatchUp")
+
+	reopened, err := f.Reopen(t.Context(), "2026-09-15", "2026-09-21", time.UTC)
+	require.NoError(t, err)
+	assert.Equal(t, 1, reopened, "closed linked issue must reopen after CatchUp refreshes v12 digest")
+}
+
+func TestCatchUpRefreshesOlderPreV13DigestForCrossWindowRecurrence(t *testing.T) {
+	d := dbtest.OpenTestDB(t)
+	oct02 := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	oct10 := time.Date(2026, 10, 10, 12, 0, 0, 0, time.UTC)
+	errText := "recurring cross-window compiler failure"
+	makeErr := func(sid string, at time.Time) db.FrictionFinding {
+		f := finding(sid, friction.KindError, friction.DetectorError, errText, "", "Bash", 1, 0)
+		f.CallIndex = dbtest.Ptr(0)
+		f.OccurredAt = &at
+		return f
+	}
+	seed(t, d,
+		subject{id: "oct2", ended: "2026-10-02T12:00:00Z", findings: []db.FrictionFinding{makeErr("oct2", oct02)}},
+		subject{id: "oct10", ended: "2026-10-10T12:00:00Z", findings: []db.FrictionFinding{makeErr("oct10", oct10)}},
+	)
+	r := newRunner(d)
+	r.Now = func() time.Time { return time.Date(2026, 10, 11, 10, 0, 0, 0, time.UTC) }
+	r.BackfillDays = 7
+	_, err := r.BuildDate(t.Context(), "2026-10-02", review.BuildOptions{})
+	require.NoError(t, err)
+	_, err = d.Writer().ExecContext(t.Context(),
+		`UPDATE friction_digests SET rules_version = 'friction-v12' WHERE date = '2026-10-02'`)
+	require.NoError(t, err)
+
+	// CatchUp must refresh both the older pre-v13 digest (2026-10-02, outside
+	// BackfillDays=7 with no pending retry) and build 2026-10-10.
+	reps, err := r.CatchUp(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, reportDates(reps), "2026-10-02")
+	assert.Contains(t, reportDates(reps), "2026-10-10")
+	assert.Equal(t, friction.RulesVersion, stored(t, d, "2026-10-02").RulesVersion)
+
+	again, err := r.CatchUp(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, again)
+
+	ks := katatest.New(t)
+	conn := kata.NewConn(kata.Config{Enabled: true, Hub: true, Endpoint: ks.Endpoint(), Project: katatest.DefaultProjectName})
+	f := &filing.Filer{
+		Kata:      conn,
+		Store:     d,
+		PublicURL: "https://av.example.test",
+		Now:       r.Now,
+	}
+	fp := makeErr("oct2", oct02).Fingerprint
+	prev, err := f.Preview(t.Context(), fp)
+	require.NoError(t, err)
+	assert.Contains(t, prev.Body, "Seen 2 times in 2 sessions since 2026-10-02")
+
+	rep, err := f.Reconcile(t.Context(), filing.Policy{
+		Kinds:       []friction.Kind{friction.KindError},
+		Since:       "2026-10-04",
+		MinSessions: 2,
+		MaxNew:      10,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, rep.Created)
 }

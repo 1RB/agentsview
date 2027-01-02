@@ -63,19 +63,14 @@ func (f *Filer) Reconcile(ctx context.Context, p Policy) (ReconcileReport, error
 	if err != nil {
 		return rep, err
 	}
-	slices.SortStableFunc(fresh, func(a, b frictiondb.FrictionPattern) int {
-		return cmp.Or(cmp.Compare(b.OccurrenceCount, a.OccurrenceCount), cmp.Compare(b.SessionCount, a.SessionCount))
-	})
-	if p.MaxNew > 0 && len(fresh) > p.MaxNew {
-		fresh = fresh[:p.MaxNew]
-	}
 	days := make(dailySignals)
-	for _, pat := range append(retries, fresh...) {
-		if err := ctx.Err(); err != nil {
-			return rep, err
-		}
-		res, err := f.file(ctx, pat.Fingerprint, true, days)
+	fileOne := func(pat frictiondb.FrictionPattern, minSessions int, since string) (attempted bool, stop bool, err error) {
+		res, err := f.file(ctx, pat.Fingerprint, true, minSessions, since, days)
 		switch {
+		case errors.Is(err, errStaleRefusalRules):
+			// Digest/findings await reclassification under friction-v13; leave
+			// filing state alone and do not consume the MaxNew budget.
+			return false, false, nil
 		case errors.Is(err, errPaused):
 			// A person unlinked it meanwhile; leave it paused.
 		case err == nil && res.Created:
@@ -84,11 +79,11 @@ func (f *Filer) Reconcile(ctx context.Context, p Policy) (ReconcileReport, error
 			rep.Linked++
 		case errors.Is(err, ErrKataNotReady):
 			// Kata went away mid-pass; the next pass starts over.
-			return rep, nil
+			return false, true, nil
 		default:
 			state, rerr := f.recordFailure(ctx, pat, err)
 			if rerr != nil {
-				return rep, rerr
+				return false, false, rerr
 			}
 			if state == frictiondb.FrictionFilingRetry {
 				rep.Retry++
@@ -96,8 +91,80 @@ func (f *Filer) Reconcile(ctx context.Context, p Policy) (ReconcileReport, error
 				rep.NeedsPerson++
 			}
 		}
+		return true, false, nil
+	}
+	for _, pat := range retries {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		_, stop, err := fileOne(pat, 0, "")
+		if err != nil {
+			return rep, err
+		}
+		if stop {
+			return rep, nil
+		}
+	}
+	if len(fresh) > 1 {
+		if err := f.rankFresh(ctx, fresh, p.MinSessions, p.Since, days); err != nil {
+			return rep, err
+		}
+	}
+	newAttempted := 0
+	for _, pat := range fresh {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		if p.MaxNew > 0 && newAttempted >= p.MaxNew {
+			break
+		}
+		attempted, stop, err := fileOne(pat, p.MinSessions, p.Since)
+		if err != nil {
+			return rep, err
+		}
+		if stop {
+			return rep, nil
+		}
+		if attempted {
+			newAttempted++
+		}
 	}
 	return rep, nil
+}
+
+// rankFresh orders fresh candidates most frequent first using verified
+// friction-v13 counts so reclassified or stale tool refusals cannot inflate a
+// pattern's filing priority over genuinely recurring patterns.
+func (f *Filer) rankFresh(
+	ctx context.Context, fresh []frictiondb.FrictionPattern, minSessions int, since string, days dailySignals,
+) error {
+	type ranked struct {
+		pat         frictiondb.FrictionPattern
+		occurrences int
+		sessions    int
+	}
+	items := make([]ranked, len(fresh))
+	for i, pat := range fresh {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		occ, sess := pat.OccurrenceCount, pat.SessionCount
+		_, _, display, err := f.resolveSignal(ctx, pat, true, minSessions, since, days)
+		switch {
+		case err == nil:
+			occ, sess = display.OccurrenceCount, display.SessionCount
+		case errors.Is(err, errStaleRefusalRules):
+			occ, sess = -1, -1
+		}
+		items[i] = ranked{pat: pat, occurrences: occ, sessions: sess}
+	}
+	slices.SortStableFunc(items, func(a, b ranked) int {
+		return cmp.Or(cmp.Compare(b.occurrences, a.occurrences), cmp.Compare(b.sessions, a.sessions))
+	})
+	for i, item := range items {
+		fresh[i] = item.pat
+	}
+	return nil
 }
 
 // candidates returns the due patterns of each kind that filter selects,

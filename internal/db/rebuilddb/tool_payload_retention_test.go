@@ -402,14 +402,22 @@ func TestToolPayloadRetentionKeepsStatusOnlyErrors(t *testing.T) {
 	require.NoError(t, err)
 	u, err := ingest.ComputeSessionFriction(db.Session{ID: "s"}, msgs, nil, ingest.FrictionOptions{RedactedToolRenderings: true})
 	require.NoError(t, err)
-	require.Len(t, u.Findings, 1)
-	require.Empty(t, u.Findings[0].Text)
-	require.NoError(t, coretest.ReplaceSessionFriction(ctx, d.DB, "s", u.Findings, u.RulesVersion, u.Hash))
+	require.Empty(t, u.Findings, "blank redacted tool failures are skipped under friction-v13")
+
+	// Pre-existing status-only error rows (empty text) are still kept intact
+	// across subsequent writes rather than treated as stripped output text.
+	stored := []db.FrictionFinding{{
+		SessionID: "s", Kind: string(friction.KindError), Detector: string(friction.DetectorError),
+		Title: "[friction/error] Read", Text: "", MessageOrdinal: new(0), CallIndex: new(0), Seq: 0,
+	}}
+	require.NoError(t, coretest.ReplaceSessionFriction(ctx, d.DB, "s", stored, "friction-v12", db.FrictionHash(stored, "friction-v12")))
 
 	coretest.InsertMessages(t, d.DB, db.Message{SessionID: "s", Ordinal: 1, Role: "user", Content: "next"})
 	got, err := frictiondb.New(d.DB).SessionFrictionFindings(ctx, "s")
 	require.NoError(t, err)
-	assert.Equal(t, u.Findings, got)
+	require.Len(t, got, 1)
+	assert.Equal(t, stored[0].Title, got[0].Title)
+	assert.Empty(t, got[0].Text)
 }
 
 func TestToolPayloadRetentionPages(t *testing.T) {

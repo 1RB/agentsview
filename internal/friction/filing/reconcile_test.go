@@ -475,3 +475,109 @@ func TestReconcileCapsNewFilingsPerPassMostFrequentFirst(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, filing.ReconcileReport{Created: 1}, rep, "the next pass takes the next one")
 }
+
+func TestReconcileRetriesContinueAfterMinSessionsRaised(t *testing.T) {
+	errSig := toolError("disk full on build", "claude:s1")
+	churnSig := friction.Signal{
+		Kind: friction.KindPattern, SubjectID: "claude:s1", SubjectKind: friction.SubjectSession,
+		Detector: "pattern.edit_churn", Label: "edit_churn", Text: "repeated edits to main.go",
+		Ordinal: new(6), RulesVersion: friction.RulesVersion,
+	}
+
+	t.Run("recovers_and_files", func(t *testing.T) {
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, errSig, churnSig)
+		c := withClock(f)
+		for range 2 {
+			s.Fail(http.MethodPost, "/issues", katatest.Fault{Status: 503, Code: "unavailable"})
+		}
+
+		rep, err := f.Reconcile(t.Context(), filing.Policy{Kinds: friction.FileableKinds, Since: digestDate, MinSessions: 1})
+		require.NoError(t, err)
+		assert.Equal(t, filing.ReconcileReport{Retry: 2}, rep)
+
+		c.advance(2 * time.Hour)
+		rep, err = f.Reconcile(t.Context(), filing.Policy{Kinds: friction.FileableKinds, Since: digestDate, MinSessions: 2})
+		require.NoError(t, err)
+		assert.Equal(t, filing.ReconcileReport{Created: 2}, rep)
+		assert.NotNil(t, patternRow(t, d, errSig.Fingerprint()).Issue)
+		assert.NotNil(t, patternRow(t, d, churnSig.Fingerprint()).Issue)
+	})
+
+	t.Run("reaches_needs_person_after_give_up_window", func(t *testing.T) {
+		s := katatest.New(t)
+		f, d := newFiler(t, s, katatest.DefaultProjectName, errSig, churnSig)
+		c := withClock(f)
+		for range 4 {
+			s.Fail(http.MethodPost, "/issues", katatest.Fault{Status: 503, Code: "unavailable"})
+		}
+
+		rep, err := f.Reconcile(t.Context(), filing.Policy{Kinds: friction.FileableKinds, Since: digestDate, MinSessions: 1})
+		require.NoError(t, err)
+		assert.Equal(t, filing.ReconcileReport{Retry: 2}, rep)
+
+		c.advance(15 * 24 * time.Hour)
+		rep, err = f.Reconcile(t.Context(), filing.Policy{Kinds: friction.FileableKinds, Since: digestDate, MinSessions: 2})
+		require.NoError(t, err)
+		assert.Equal(t, filing.ReconcileReport{NeedsPerson: 2}, rep)
+		for _, fp := range []string{errSig.Fingerprint(), churnSig.Fingerprint()} {
+			st := patternRow(t, d, fp).Filing
+			require.NotNil(t, st)
+			assert.Equal(t, frictiondb.FrictionFilingNeedsPerson, st.State)
+		}
+	})
+}
+
+func TestReconcileRanksFreshByVerifiedCountsExcludingRefusals(t *testing.T) {
+	const oldDay = "2026-09-12"
+	// Inflated pattern has 3 historical v12 denials on oldDay plus 2 genuine
+	// v13 errors on digestDate (stored 5, verified 2).
+	// Genuine pattern has 3 genuine v13 errors on digestDate (stored 3, verified 3).
+	inflatedText := "permission denied opening socket"
+	genuineText := "timeout waiting for worker"
+
+	s := katatest.New(t)
+	f, d := newFiler(t, s, katatest.DefaultProjectName)
+
+	// Seed oldDay under v12 with 3 denials sharing inflatedText's fingerprint,
+	// then upgrade oldDay to v13 with those denials reclassified away while
+	// friction_patterns retains the historical count of 3.
+	var oldDenials []friction.Signal
+	for i := range 3 {
+		sig := toolError(inflatedText, fmt.Sprintf("claude:denial-%d", i))
+		sig.RulesVersion = "friction-v12"
+		oldDenials = append(oldDenials, sig)
+	}
+	seedDigestRevision(t, d, oldDay, 1, oldDenials...)
+	seedDigestRevision(t, d, oldDay, 2) // upgraded v13 digest without the denials
+
+	var todaySigs []friction.Signal
+	for i := range 2 {
+		sig := toolError(inflatedText, fmt.Sprintf("claude:real-a-%d", i))
+		sig.RulesVersion = friction.RulesVersion
+		todaySigs = append(todaySigs, sig)
+	}
+	for i := range 3 {
+		sig := toolError(genuineText, fmt.Sprintf("claude:real-b-%d", i))
+		sig.RulesVersion = friction.RulesVersion
+		todaySigs = append(todaySigs, sig)
+	}
+	seedDigestRevision(t, d, digestDate, 2, todaySigs...)
+
+	inflatedFP := toolError(inflatedText, "claude:x").Fingerprint()
+	genuineFP := toolError(genuineText, "claude:x").Fingerprint()
+	require.Equal(t, 5, patternRow(t, d, inflatedFP).OccurrenceCount)
+	require.Equal(t, 3, patternRow(t, d, genuineFP).OccurrenceCount)
+
+	policy := filing.Policy{Kinds: []friction.Kind{friction.KindError}, Since: digestDate, MinSessions: 2, MaxNew: 1}
+	rep, err := f.Reconcile(t.Context(), policy)
+	require.NoError(t, err)
+	assert.Equal(t, filing.ReconcileReport{Created: 1}, rep)
+	assert.NotNil(t, patternRow(t, d, genuineFP).Issue, "higher verified count must be filed first")
+	assert.Nil(t, patternRow(t, d, inflatedFP).Issue, "reclassified denials must not inflate priority")
+
+	rep, err = f.Reconcile(t.Context(), policy)
+	require.NoError(t, err)
+	assert.Equal(t, filing.ReconcileReport{Created: 1}, rep)
+	assert.NotNil(t, patternRow(t, d, inflatedFP).Issue)
+}

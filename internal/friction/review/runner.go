@@ -2,6 +2,7 @@ package review
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -139,6 +140,9 @@ func signalFromFinding(f db.FrictionFinding, s frictiondb.FrictionSubject) frict
 	}
 	if fp != "" && fp != sig.Fingerprint() {
 		sig.StoredFingerprint = fp
+	}
+	if rv := cmp.Or(f.RulesVersion, s.RulesVersion); rv != "" && !friction.RulesExcludeToolRefusals(rv) {
+		sig.RulesVersion = rv
 	}
 	if f.OccurredAt != nil {
 		sig.OccurredAt = *f.OccurredAt
@@ -398,12 +402,22 @@ func (r *Runner) buildDate(ctx context.Context, date string, opts BuildOptions) 
 	}
 	signals = append(signals, diagnostics...)
 
+	var pendingRuleSubjects []string
+	if r.Store.ReadOnly() {
+		for _, s := range subjects {
+			if !friction.RulesExcludeToolRefusals(s.RulesVersion) {
+				pendingRuleSubjects = append(pendingRuleSubjects, s.SubjectID)
+			}
+		}
+		slices.Sort(pendingRuleSubjects)
+	}
 	snap := Snapshot{
 		Date: date, Signals: signals,
-		P0Alerts:        friction.DetectP0Alerts(errorSignals, func(id string) bool { return subAgent[id] }),
-		SessionsScanned: len(subjects),
-		SessionsSkipped: skipped,
-		Timezone:        loc.String(), RulesVersion: friction.RulesVersion,
+		P0Alerts:            friction.DetectP0Alerts(errorSignals, func(id string) bool { return subAgent[id] }),
+		SessionsScanned:     len(subjects),
+		SessionsSkipped:     skipped,
+		pendingRuleSubjects: pendingRuleSubjects,
+		Timezone:            loc.String(), RulesVersion: friction.RulesVersion,
 	}
 	if opts.DryRun {
 		return Report{Date: date, Snapshot: snap, Pending: pending}, nil
