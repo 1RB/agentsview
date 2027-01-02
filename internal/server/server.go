@@ -1645,19 +1645,26 @@ func (s *Server) ListenAndServe() error {
 
 // Serve starts the HTTP server on an existing listener.
 func (s *Server) Serve(ln net.Listener) error {
-	addr := ln.Addr().String()
+	srv := newHTTPServer(s.baseCtx, s.Handler(), s.httpReadTimeout)
+	srv.Addr = ln.Addr().String()
+	return s.serve(srv, func() error { return srv.Serve(ln) })
+}
+
+// newHTTPServer returns a server whose requests end with ctx, unless it is nil.
+func newHTTPServer(ctx context.Context, handler http.Handler, readTimeout time.Duration) *http.Server {
 	srv := &http.Server{
-		Addr:        addr,
-		Handler:     s.Handler(),
-		ReadTimeout: s.httpReadTimeout,
+		Handler:     handler,
+		ReadTimeout: readTimeout,
 		IdleTimeout: 120 * time.Second,
 	}
-	if s.baseCtx != nil {
-		ctx := s.baseCtx
-		srv.BaseContext = func(_ net.Listener) context.Context {
-			return ctx
-		}
+	if ctx != nil {
+		srv.BaseContext = func(net.Listener) context.Context { return ctx }
 	}
+	return srv
+}
+
+// serve runs the caches the app needs while run answers requests on srv.
+func (s *Server) serve(srv *http.Server, run func() error) error {
 	s.mu.Lock()
 	s.httpSrv = srv
 	s.mu.Unlock()
@@ -1686,8 +1693,8 @@ func (s *Server) Serve(ln net.Listener) error {
 			<-cacheDone
 		}()
 	}
-	log.Printf("Starting server at http://%s", addr)
-	return srv.Serve(ln)
+	log.Printf("Starting server at http://%s", srv.Addr)
+	return run()
 }
 
 // Shutdown gracefully shuts down the HTTP server, stops its on-demand archive
