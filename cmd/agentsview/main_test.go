@@ -3942,26 +3942,35 @@ func TestSyncWatchBatchReportsClassifiedReconciliationRetryScope(t *testing.T) {
 	})
 }
 
-// The serve daemon installs its default soft memory limit only when the
-// operator has not set GOMEMLIMIT themselves.
-func TestApplyServeMemoryLimit(t *testing.T) {
-	t.Run("sets the default when GOMEMLIMIT is unset", func(t *testing.T) {
-		t.Setenv("GOMEMLIMIT", "")
-		var limits []int64
-		applyServeMemoryLimit(func(limit int64) int64 {
-			limits = append(limits, limit)
-			return 0
+// The serve daemon collects more often on a computer with little memory, and
+// each heap default yields to the operator's own GOMEMLIMIT or GOGC.
+func TestApplyServeMemoryDefaults(t *testing.T) {
+	const untouched = -1
+	for _, tc := range []struct {
+		name             string
+		total            uint64
+		memLimit, gogc   string
+		wantLimit        int64
+		wantGCPercentage int
+	}{
+		{"8 GB laptop", 8 << 30, "", "", serveMemoryLimitBytes, 50},
+		{"32 GB laptop", 32 << 30, "", "", serveMemoryLimitBytes, 50},
+		{"larger computer collects at the usual growth", 48 << 30, "", "", serveMemoryLimitBytes, untouched},
+		{"unknown memory", 0, "", "", serveMemoryLimitBytes, untouched},
+		{"operator limit", 16 << 30, "3GiB", "", untouched, 50},
+		{"operator GC percent", 16 << 30, "", "100", serveMemoryLimitBytes, untouched},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOMEMLIMIT", tc.memLimit)
+			t.Setenv("GOGC", tc.gogc)
+			limit, percent := int64(untouched), untouched
+			applyServeMemoryDefaults(tc.total,
+				func(v int64) int64 { limit = v; return 0 },
+				func(v int) int { percent = v; return 0 })
+			assert.Equal(t, tc.wantLimit, limit)
+			assert.Equal(t, tc.wantGCPercentage, percent)
 		})
-		assert.Equal(t, []int64{serveMemoryLimitBytes}, limits)
-	})
-
-	t.Run("respects an operator override", func(t *testing.T) {
-		t.Setenv("GOMEMLIMIT", "1GiB")
-		applyServeMemoryLimit(func(int64) int64 {
-			assert.Fail(t, "an operator GOMEMLIMIT must leave the limit alone")
-			return 0
-		})
-	})
+	}
 }
 
 // An absent configured root (unmounted volume, deleted directory) or a
