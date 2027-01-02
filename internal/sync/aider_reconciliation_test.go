@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/dbtest"
@@ -13,6 +12,7 @@ import (
 	"go.kenn.io/agentsview/internal/parser/aider"
 	"go.kenn.io/agentsview/internal/sync/sessionwrite"
 	"go.kenn.io/agentsview/internal/sync/syncfixture"
+	"go.kenn.io/agentsview/internal/testutil"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -294,9 +294,10 @@ func TestAiderAppendKeepsPinnedRepeatedPrompt(t *testing.T) {
 }
 
 func TestAiderLocalTimeUpgradeReparsesUnchangedHistory(t *testing.T) {
-	local := time.Local                           //nolint:forbidigo // Aider headers use the process time zone.
-	t.Cleanup(func() { time.Local = local })      //nolint:forbidigo // Restore the process time zone.
-	time.Local = time.FixedZone("UTC+9", 9*60*60) //nolint:forbidigo // Distinguish local Aider headers from legacy UTC values.
+	// UTC+9 distinguishes local Aider headers from legacy UTC timestamps.
+	if !testutil.InPinnedZone(t, 9) {
+		return
+	}
 
 	require.Equal(t, []parser.AgentType{parser.AgentAider}, db.ScopedDataVersionProviders(270, 271))
 	database := openTestDB(t)
